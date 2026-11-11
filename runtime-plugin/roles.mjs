@@ -41,9 +41,9 @@ const workModeBySession = new Map()
 
 /** 按角色隐藏的技能：只用于目录文本裁剪；工具级不拒载，仍可从目录外加载。 */
 const HIDDEN_SKILLS = {
-  captain: ['bsf-manifest', 'bsf-chore', 'bsf-livefire', 'bsf-scout'],
+  captain: ['bsf-manifest', 'bsf-chore', 'bsf-scout'],
   mate: ['bsf-chart', 'bsf-commission'],
-  hand: ['bsf-chart', 'bsf-commission', 'bsf-manifest', 'bsf-chore', 'bsf-livefire', 'bsf-logbook', 'bsf-parrot'],
+  hand: ['bsf-chart', 'bsf-commission', 'bsf-manifest', 'bsf-chore', 'bsf-logbook', 'bsf-parrot'],
 }
 
 /** 技能目录行：`- \`name\`: description`。 */
@@ -162,7 +162,7 @@ function installSkillFilter(ctx, agent, role) {
 const SKILL_ROUTE = {
   captain: '【可用技能】bsf-chart 切群、bsf-commission 派 mate、bsf-parrot 问需求、bsf-logbook 记录。不加载 mate/hand 的执行类技能。',
   mate: '【可用技能】bsf-manifest 拆任务、bsf-chore 派 hand、bsf-livefire 交付前验证、bsf-scout 定位、bsf-parrot 问需求、bsf-logbook 记录。',
-  hand: '【可用技能】只有定位不明时才用 bsf-scout；其余按 mate 给的任务文字直接做，不加载管理与规划类技能。',
+  hand: '【可用技能】bsf-livefire 交付前验证（入口×输入×环境走用户路线）、bsf-scout 定位；其余按 mate 给的任务文字直接做，不加载管理与规划类技能。',
 }
 
 const hookTextCache = new Map()
@@ -232,6 +232,14 @@ export function workModeState(agent, role) {
   const stored = agent?.id ? workModeBySession.get(agent.id) : undefined
   if (stored) return { mode: stored.mode, group: stored.group, source: 'explicit' }
   return { mode: DEFAULT_WORK_MODE[role] ?? 'single-task', group: null, source: 'default' }
+}
+
+/** 当前可用技能路由：显式 set 的档位按档位角色算，未定档按结构角色算（供每用户回合重锚）。 */
+export function skillRouteFor(ctx, agent) {
+  const role = classify(ctx, agent)
+  const { mode, source } = workModeState(agent, role)
+  const routeRole = source === 'explicit' ? MODE_ROLE[mode] ?? role : role
+  return SKILL_ROUTE[routeRole] ?? ''
 }
 
 /** set：记下本会话档位，并追加注入该档组合文本（正文 + 随档路由）；切换不清除已注入内容。 */
