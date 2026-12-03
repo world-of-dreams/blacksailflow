@@ -162,14 +162,10 @@ if (withProbe) {
 }
 commitText(patchPath, nextPatch, 'cordis.patch.yml')
 
-// 5. profile hooks.json（三个事件：SessionStart / UserPromptSubmit / Stop）
+// 5. profile hooks.json（只注册 Stop；常驻规则已改由插件 system prompt section 承担）
 const hooksJson = readJson(hooksJsonPath, null) ?? { hooks: {} }
 hooksJson.hooks ??= {}
-const hookSpecs = [
-  ['SessionStart', 'task-discipline-hook.mjs', ['--event=SessionStart'], 30],
-  ['UserPromptSubmit', 'task-discipline-hook.mjs', ['--event=UserPromptSubmit'], 30],
-  ['Stop', 'stop-autoloop.mjs', [], 15],
-]
+const hookSpecs = [['Stop', 'stop-autoloop.mjs', [], 15]]
 for (const [event, script, extra, timeout] of hookSpecs) {
   hooksJson.hooks[event] ??= []
   const scriptPath = join(pluginDir, 'hooks', script)

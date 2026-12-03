@@ -14,7 +14,7 @@
  *   1. 只判本会话自己名下的 running 任务（owner 判定见下）；别人的、非 running 的不判。
  *   2. 对这些任务逐条执行 acceptance[i].verify.command（cwd=verify.cwd）：
  *      全部 exit 0 = 达标 → 放行；任一非 0/超时/缺 verify/超预算 = 未达标 → decision:block，
- *      理由点名「任务 id + 第几条 check + 命令 + exit code」。
+ *      理由每个任务只点名第一条未过项。
  *   3. 预算：每会话最多判 MAX_TASKS 个任务，每条命令 CMD_TIMEOUT_MS 超时，
  *      全部判定总预算 TOTAL_BUDGET_MS；超预算的条目按未达标写「未能判定（预算不足）」。
  *      hooks.json Stop timeout=15s，最坏 2s(stdin) + 9s(判定) < 15s。
@@ -22,14 +22,14 @@
  *      冷却中或次数用尽则放行，不再起判定进程。
  *   5. 任何异常一律放行（输出 {}），绝不阻塞正常结束。
  *
- * 自己名下的判定依据（只看 owner 字段）：
- *   1. owner === 本会话 session_id；
- *   2. owner 形如 `hand:<hex>` 且本会话 id 以该 hex 开头（hand 的 owner 用会话 id 前 8 位，
- *      例：hand:0eaf3fd7 ↔ 0eaf3fd7-4def-46e7-8b55-d05de5ac8fdf）；
- *   3. owner 等于本会话的 teammate 名：从本会话头取 parentSession（团队根会话 id），
+ * 自己名下的判定依据（先看 ownerSession）：
+ *   0. `ownerSession` 为空 → 不判（旧任务不知道是谁认领的，不拦任何人）。
+ *   1. `ownerSession` 等于本会话 session_id（两侧都去掉可选 `session-` 前缀后比较）。
+ *   2. `owner` 等于本会话的 teammate 名：从本会话头取 parentSession（团队根会话 id），
  *      在该根会话日志的 `team/member` 事件里按 member.id === 本会话 id 取 name；
- *   4. 本会话没有 parentSession（团队根会话）时，owner === 'lead'。
- *   名称取不到时退化为 1、2 两条（只按 id 相关拦），不对“可能属于我”的名字做猜测。
+ *      根会话（无 parentSession）不认任何名字。
+ *   3. `owner` 形如 `hand:<hex>` 且本会话 id 以该 hex 开头（hand 的 owner 用会话 id 前 8 位）。
+ *   2、3 两条都要求 `ownerSession` 已存在（第 0 条已挡住旧任务）。
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -104,12 +104,22 @@ function readFrames(path) {
   return text;
 }
 
-/** 会话目录 = `${project}/${sessionId}`；project 段编码规则归宿主，这里按 id 扫一遍。 */
+/** 会话目录 = `${project}/${sessionId}`；project 段编码规则归宿主，这里按 id 扫一遍。
+ *  宿主写的目录名带 `session-` 前缀（如 `session-<uuid>`），payload 里的 session_id 不带，
+ *  两种形态都试，命中即返回。
+ */
 function findSessionDir(sessionId) {
+  const id = String(sessionId ?? '').trim();
+  if (!id) return undefined;
+  const candidates = id.startsWith('session-')
+    ? [id, id.slice('session-'.length)]
+    : [id, `session-${id}`];
   try {
     for (const project of readdirSync(SESSIONS_ROOT)) {
-      const dir = join(SESSIONS_ROOT, project, sessionId);
-      if (existsSync(join(dir, 'session.v4.jsonl.zstd'))) return dir;
+      for (const name of candidates) {
+        const dir = join(SESSIONS_ROOT, project, name);
+        if (existsSync(join(dir, 'session.v4.jsonl.zstd'))) return dir;
+      }
     }
   } catch {
     // 读不到就当作对自己的名一无所知。
@@ -117,7 +127,16 @@ function findSessionDir(sessionId) {
   return undefined;
 }
 
-/** 本会话自己名下的 owner 名称集合（判定依据 3、4）；取不到就是空集。 */
+/** 会话 id 归一：去掉可选的 `session-` 前缀，两种形态视为同一会话。 */
+function bareSessionId(value) {
+  const id = String(value ?? '').trim();
+  return id.startsWith('session-') ? id.slice('session-'.length) : id;
+}
+
+/** 本会话自己名下的 owner 名称集合（判定依据 3）；取不到就是空集。
+ *  团队根会话（无 parentSession）不返回任何名字：根会话只按 ownerSession 认领任务，
+ *  不再把所有 `owner=lead` 的 running 任务算成自己的。
+ */
 function ownNames(sessionId) {
   const names = new Set();
   const dir = findSessionDir(sessionId);
@@ -132,17 +151,14 @@ function ownNames(sessionId) {
   } catch {
     return names;
   }
-  if (!header?.parentSession) {
-    names.add('lead');
-    return names;
-  }
+  if (!header?.parentSession) return names;
   const parentDir = findSessionDir(header.parentSession);
   if (!parentDir) return names;
   for (const line of readFrames(join(parentDir, 'session.v4.jsonl.zstd')).split('\n')) {
     if (!line.includes('"team/member"')) continue;
     try {
       const member = JSON.parse(line)?.data?.member;
-      if (member?.id === sessionId && typeof member.name === 'string' && member.name) {
+      if (bareSessionId(member?.id) === bareSessionId(sessionId) && typeof member.name === 'string' && member.name) {
         names.add(member.name);
       }
     } catch {
@@ -152,14 +168,19 @@ function ownNames(sessionId) {
   return names;
 }
 
-/** owner 是否属于本会话（判定依据 1、2 加名称集合）。 */
+/** owner 是否属于本会话（判定依据 1、2 加名称集合）。
+ *  没有 `ownerSession` 的旧任务一律不判：不知道是谁认领的，就不拦任何人。
+ */
 function ownsTask(task, sessionId, names) {
+  const ownerSession = typeof task?.ownerSession === 'string' ? task.ownerSession.trim() : '';
+  if (!ownerSession) return false;
+  if (bareSessionId(ownerSession) === bareSessionId(sessionId)) return true;
   const owner = String(task?.owner ?? '').trim();
   if (!owner) return false;
-  if (owner === sessionId || names.has(owner)) return true;
+  if (names.has(owner)) return true;
   if (!owner.startsWith('hand:')) return false;
   const idPrefix = owner.slice('hand:'.length);
-  return idPrefix.length > 0 && sessionId.startsWith(idPrefix);
+  return idPrefix.length > 0 && bareSessionId(sessionId).startsWith(idPrefix);
 }
 
 /** 跑一条 verify 命令；返回 {outcome:'pass'|'exit'|'timeout'|'spawn'}。 */
@@ -226,22 +247,38 @@ function judgeDelivery(running) {
   return failures;
 }
 
-function failureLine(failure) {
-  const head = `- ${failure.task.id}「${failure.task.title ?? ''}」`;
-  if (failure.kind === 'budget') return `${head}：未能判定（预算不足），先在回合内手动跑。`;
-  if (failure.kind === 'no-acceptance') return `${head}：缺 acceptance（无 verify 可判），先补验收项。`;
-  const entry = `第 ${failure.index + 1} 条${failure.check ? `「${failure.check}」` : ''}：`;
-  if (failure.kind === 'missing') return `${head}${entry}缺 verify.command/cwd，无法判定。`;
-  if (failure.outcome === 'timeout') {
-    if (failure.timeoutMs >= CMD_TIMEOUT_MS) {
-      return `${head}${entry}命令 \`${failure.command}\` 超时（${CMD_TIMEOUT_MS / 1000}s），未达标（cwd=${failure.cwd}）。`;
-    }
-    return `${head}${entry}命令 \`${failure.command}\` 超出判定预算（剩余 ${failure.timeoutMs}ms 内未完成），未能判定，先在回合内手动跑（cwd=${failure.cwd}）。`;
+const SUMMARY_COMMAND_CHARS = 60;
+
+/** 摘要里不原样回显整条命令：压成一行并截断。 */
+function clip(text) {
+  const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return value.length > SUMMARY_COMMAND_CHARS ? `${value.slice(0, SUMMARY_COMMAND_CHARS)}…` : value;
+}
+
+/** 第一条未过项的摘要：优先用 acceptance 的 check 文本，没有才退回截断后的命令。 */
+function failureSummary(failure) {
+  if (failure.kind === 'budget') return '未能判定（预算不足）';
+  if (failure.kind === 'no-acceptance') return '缺 acceptance';
+  if (failure.kind === 'missing') return `第 ${failure.index + 1} 条缺 verify`;
+  const head = failure.check
+    ? `第 ${failure.index + 1} 条「${clip(failure.check)}」`
+    : `第 ${failure.index + 1} 条命令 \`${clip(failure.command)}\``;
+  if (failure.outcome === 'timeout') return `${head}超时`;
+  if (failure.outcome === 'spawn') return `${head}无法执行（${failure.error}）`;
+  return `${head}未通过（exit ${failure.code}）`;
+}
+
+/** 每个任务只点名第一条未过项，理由保持一行一条。 */
+function blockReason(failures) {
+  const lines = [];
+  const seen = new Set();
+  for (const failure of failures) {
+    const id = String(failure.task?.id ?? '');
+    if (seen.has(id)) continue;
+    seen.add(id);
+    lines.push(`任务 ${id} 交付未过：${failureSummary(failure)}；继续做完或写清卡点。`);
   }
-  if (failure.outcome === 'spawn') {
-    return `${head}${entry}命令 \`${failure.command}\` 无法执行（${failure.error}），未达标（cwd=${failure.cwd}）。`;
-  }
-  return `${head}${entry}命令 \`${failure.command}\` exit code ${failure.code}（cwd=${failure.cwd}），未达标。`;
+  return lines.join('\n');
 }
 
 const raw = await readStdin();
@@ -319,10 +356,6 @@ try {
   process.exit(0);
 }
 
-const reason = [
-  `回合结束前自检：本会话名下 ${running.length} 个进行中任务，交付未达标 ${failures.length} 项：`,
-  ...failures.map(failureLine),
-  '先修上面点名的条目（同一条命令跑到 exit 0）再结束回合。',
-].join('\n');
+const reason = blockReason(failures);
 
 process.stdout.write(JSON.stringify({ decision: 'block', reason }) + '\n');

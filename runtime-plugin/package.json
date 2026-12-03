@@ -1,6 +1,6 @@
 {
   "name": "@local/blacksailflow",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "blacksailflow runtime: role hooks (captain/mate/hand), self-owned goals and the manifest task board.",

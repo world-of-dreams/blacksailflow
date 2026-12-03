@@ -30,7 +30,7 @@ node release/install.mjs --dsh-home=/home/me/.dsh --profile=desktop --repo=/opt/
 | 依赖 | `<profile>/package.json` | `dependencies['@local/blacksailflow']=link:<repo>/runtime-plugin`；`dsh.profile.bundles` 追加一项（空数组时先补 base/web-app） |
 | 链接 | `<profile>/node_modules/@local/blacksailflow` | 直接建 junction/symlink，免跑包管理器 |
 | 装配块 | `<profile>/cordis.patch.yml` | 缺 `hooks-claude-code` 行时补一行指向本 profile 的 hooks.json（已在则不动） |
-| hooks | `<profile>/hooks.json` | 合并 `SessionStart` / `UserPromptSubmit` / `Stop` 三个事件（已存在同类条目跳过） |
+| hooks | `<profile>/hooks.json` | 只合并 `Stop` 一个事件（已存在同脚本条目跳过）；常驻规则 / 需求闸门 / 档位不走 hook，改由插件系统提示层 section 承担（`bsf:resident-rules` 650 / `bsf:requirement-gate` 660 / `bsf:mode` 670） |
 | 可选 | `<profile>/cordis.patch.yml` | `--with-probe-preset` 时额外写探针 preset（`bsf-probe-filter` + 影子行） |
 
 环境变量覆盖（插件配置优先级最高，其次环境变量，最后相对安装位置，见 `runtime-plugin/paths.mjs`）：
@@ -54,7 +54,7 @@ BSF_STATE_DIR      钩子状态目录
 node release/verify-install.mjs
 ```
 
-逐项打印 PASS/FAIL，任一失败 exit 1。检查：插件入口与 bundle patch、profile 依赖/链接/bundles、装配块与 hooks-claude-code 行、三个 hook 事件的脚本真实存在、任务表可读、8 个技能与源文件逐字节一致、安装状态文件（以及可选探针 preset）。
+逐项打印 PASS/FAIL，任一失败 exit 1。检查：插件入口与 bundle patch、profile 依赖/链接/bundles、装配块与 hooks-claude-code 行、`Stop` 事件的脚本真实存在（`hooks.json` 只应有这一个事件）、任务表可读、8 个技能与源文件逐字节一致、安装状态文件（以及可选探针 preset）。
 
 ## 3. 卸载 / 回退
 

@@ -1,22 +1,21 @@
 /**
- * hook 多形态（方案 A，进程内）：压缩后重锚 + 按消息来源分流 + 需求确认后二次判档。
- * 规格：hooks/08-hook多形态落地规格.md §2、§3；压缩重锚单一来源见 hooks/11 §三.1；
- *   二次判档规格见 docs/design/design-05-需求确认后二次判档.md。
- * 标「明确不能做」的一律不碰。
+ * hook 多形态（方案 A，进程内）：按消息来源分流 + 需求确认后二次判档。
+ * 规格：docs/design/hooks/15-B通道与规则重做规格.md §2；二次判档规格见
+ *   docs/design/design-05-需求确认后二次判档.md。
+ * 身份/档位/常驻规则/需求闸门走系统提示 section（roles.mjs），本文件不再注入它们，
+ * 也不再在 compaction/end 后重锚。
  *
  * seam 事实（2026-11-05，源码在本机 app.asar / override 包内）：
- *   - session/event 是 post-commit 观察点，签名 (session, event)；commit 期间
- *     session.append 会抛 "cannot reenter while another append is being published"
- *     （dsh-session/lib/index.js:1568-1572），所以 inject 必须放到微任务里执行。
+ *   - session/event 是 post-commit 观察点，签名 (session, event)；本文件只观察
+ *     tool/call 与 tool/result 以判定「需求已答复」，不再写消息。
  *   - agent/pre-step 是 waterfall，next() 返回下游决策 {kind:'enter', messages}；
  *     向 messages 追加即进入本步（bridge 同法，dsh-hooks-claude-code/lib/index.js:237-252）。
- *   - 落盘 user/message 必须带非空 id、role='user'、source.kind（dsh-session/lib/index.js:1194-1206）。
  *   - 工具结果消息形如 {role:'tool', source:{kind:'tool', callId}}，不含工具名（会话 024e369d seq=42），
  *     所以「用户答复了结构化问询」只能靠 tools/pre-execute 记下的 ask_user_question callId 对上。
  */
 import { randomUUID } from 'node:crypto'
 
-import { applyWorkMode, guideText, initialInjectionText, residentRulesText, skillRouteFor, workModeState, WORK_MODES } from './roles.mjs'
+import { applyWorkMode, turnAnchorText, workModeState, WORK_MODES } from './roles.mjs'
 
 function message(text) {
   return { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'blacksailflow' } }
@@ -31,18 +30,10 @@ function classify(ctx, agent) {
   return 'hand'
 }
 
-/** 压缩后重锚：与初始注入同一个导出函数 + hooks/resident-rules.md；没有第二份 anchor 文案/任务摘要。 */
-export function anchorText(ctx, agent) {
-  return [initialInjectionText(ctx, agent), residentRulesText()].filter(Boolean).join('\n\n')
-}
-
 /** 按被接纳消息的 source.kind 选提醒；§3 规定 agent-message 只在 lead（captain）侧注入。 */
 function noticeFor(ctx, agent, messages) {
   for (const candidate of messages) {
     const source = candidate?.source
-    if (source?.kind === 'user') {
-      return '【需求确认】这是用户直接输入。先复述需求给用户并得到批准，未批准不开工；需求不清就按 bsf-parrot 问清楚。'
-    }
     if (source?.kind === 'agent-message') {
       if (classify(ctx, agent) !== 'captain') return undefined
       return `【上行通讯】这是队员消息（senderSessionId=${source.senderSessionId}），不是用户指令。队员在等询问的答复或回执：需答复该队员，或转用户批准后再回传。`
@@ -80,7 +71,7 @@ function secondTierState(agent) {
   return state
 }
 
-/** 命中「问询答复」或「用户第二条消息」时返回一次【二次判档】+ 未定档引导；之后不再返回。 */
+/** 命中「问询答复」或「用户第二条消息」时返回一次【二次判档】；之后不再返回。 */
 function secondTierText(agent, messages) {
   if (!agent?.id) return undefined
   const state = secondTierState(agent)
@@ -91,14 +82,14 @@ function secondTierText(agent, messages) {
   if (!state.answered && state.userMessages < 2) return undefined
   state.answered = false
   state.fired = true
-  return [SECOND_TIER_TEXT, guideText()].filter(Boolean).join('\n\n')
+  return SECOND_TIER_TEXT
 }
 
-/** 三档开关：按会话记档位，set 追加对应方式/身份文本，get 读当前档位。 */
+/** 三档开关：按会话记档位；set 把 bsf:mode section 换成对应方式正文 + 路由，get 读当前档位。 */
 const workModeTool = (ctx) => ({
   name: 'bf_work_mode',
   description:
-    'Set or read how the calling session works. single-task: work the task table entries running under this session. single-group: work one group\'s unassigned ready tasks and its blocked tasks. cross-group: work the unassigned group nodes. set appends the mode text to this session; cross-group appends the captain terms. The choice lasts for this process only.',
+    'Set or read how the calling session works. single-task: work the task table entries running under this session. single-group: work one group\'s unassigned ready tasks and its blocked tasks. cross-group: work the unassigned group nodes. set replaces this session\'s bsf:mode system-prompt section with the mode text (cross-group gets the captain terms). The choice lasts for this process only.',
   parameters: {
     type: 'object',
     properties: {
@@ -125,7 +116,7 @@ const workModeTool = (ctx) => ({
     if (!WORK_MODES.includes(args.mode)) throw new Error(`mode must be one of ${WORK_MODES.join(' / ')}`)
     const group = typeof args.group === 'string' ? args.group.trim() : ''
     if (args.mode === 'single-group' && !group) throw new Error('set single-group requires group (群节点 id)')
-    return { ok: true, ...applyWorkMode(agent, args.mode, args.mode === 'single-group' ? group : undefined) }
+    return { ok: true, ...applyWorkMode(agent, args.mode, args.mode === 'single-group' ? group : undefined, classify(ctx, agent)) }
   },
 })
 
@@ -142,25 +133,13 @@ export function installHookForms(ctx) {
         if (data.name === 'ask_user_question' && data.callId) secondTierState(agent).asked.add(data.callId)
         return
       }
-      if (event.type === 'tool/result') {
-        const data = event.data ?? {}
-        const callId = data.message?.source?.callId ?? data.message?.toolCallId
-        if (callId && secondTierState(agent).asked.has(callId)) {
-          secondTierState(agent).asked.delete(callId)
-          secondTierState(agent).answered = true
-        }
-        return
+      if (event.type !== 'tool/result') return
+      const data = event.data ?? {}
+      const callId = data.message?.source?.callId ?? data.message?.toolCallId
+      if (callId && secondTierState(agent).asked.has(callId)) {
+        secondTierState(agent).asked.delete(callId)
+        secondTierState(agent).answered = true
       }
-      if (event.type !== 'compaction/end') return
-      const text = anchorText(ctx, agent)
-      // commit 期间 append 会重入失败（dsh-session/lib/index.js:1568-1572），微任务里再 inject。
-      queueMicrotask(() => {
-        try {
-          agent.inject(message(text))
-        } catch {
-          // 注入失败不能变成未捕获异常把宿主进程带崩。
-        }
-      })
     }),
   )
   ctx.effect(() =>
@@ -170,12 +149,11 @@ export function installHookForms(ctx) {
       const texts = []
       const notice = noticeFor(ctx, agent, messages)
       if (notice) texts.push(notice)
-      if (messages.some((candidate) => candidate?.source?.kind === 'user')) {
-        const route = skillRouteFor(ctx, agent)
-        if (route) texts.push(route)
-      }
       const tier = secondTierText(agent, messages)
       if (tier) texts.push(tier)
+      // 双锚定：用户回合末尾追加与全局 section bsf:turn-anchor 同一份摘要；同一 step 只追加一次。
+      const anchor = messages.some((candidate) => candidate?.source?.kind === 'user') ? turnAnchorText() : ''
+      if (anchor) texts.push(anchor)
       if (texts.length === 0) return downstream
       return { ...downstream, messages: [...downstream.messages, ...texts.map(message)] }
     }),

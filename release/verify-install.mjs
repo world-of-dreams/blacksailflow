@@ -62,15 +62,26 @@ check(
   /id:\s*hooks-claude-code/.test(profilePatch) && slash(profilePatch).includes(slash(join(profileDir, 'hooks.json'))),
 )
 
-// 5. hooks.json 三个事件都指向存在的脚本
+// 5. hooks.json 的 Stop 指向存在的脚本；常驻规则事件已退役，不再注册
 const hooksJson = readJson(join(profileDir, 'hooks.json'), null)
-const wanted = { SessionStart: 'task-discipline-hook.mjs', UserPromptSubmit: 'task-discipline-hook.mjs', Stop: 'stop-autoloop.mjs' }
+const wanted = { Stop: 'stop-autoloop.mjs' }
 for (const [event, script] of Object.entries(wanted)) {
   const entries = hooksJson?.hooks?.[event] ?? []
   const commands = entries.flatMap((entry) => (entry?.hooks ?? []).map((hook) => String(hook?.command ?? '')))
   const command = commands.find((line) => line.includes(script))
   const scriptPath = command ? command.split('"').find((part) => part.includes(script)) : undefined
   check(`hooks.json ${event} 指向 ${script} 且文件存在`, Boolean(scriptPath) && existsSync(scriptPath), scriptPath ?? '未注册')
+}
+{
+  // 用户自己加的 SessionStart/UserPromptSubmit 条目要原样保留，这里只查安装器不再注册常驻规则脚本。
+  const commands = Object.values(hooksJson?.hooks ?? {})
+    .flat()
+    .flatMap((entry) => (entry?.hooks ?? []).map((hook) => String(hook?.command ?? '')))
+  check(
+    'hooks.json 不给 task-discipline-hook.mjs 注册任何事件',
+    !commands.some((line) => line.includes('task-discipline-hook.mjs')),
+    commands.filter((line) => line.includes('task-discipline-hook.mjs')).join(' | '),
+  )
 }
 
 // 6. 任务表

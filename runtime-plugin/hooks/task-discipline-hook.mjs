@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 /**
+ * 2026-11-17 起常驻规则由插件 system prompt section 承担，本脚本不再注册（文件保留，不再被 hooks.json 引用）。
+ *
  * 【常驻规则】原生 hook 脚本 —— SessionStart 与 UserPromptSubmit **共用本文件、同一来源**。
  *
  * 来源（唯一来源）：`hooks/resident-rules.md`，运行时读取；路径由本脚本位置推出

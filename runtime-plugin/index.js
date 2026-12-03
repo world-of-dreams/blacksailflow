@@ -13,7 +13,7 @@ import { promises as fs } from 'node:fs'
 import { dirname } from 'node:path'
 import { promisify } from 'node:util'
 
-import { installRoleHooks } from './roles.mjs'
+import { installRoleHooks, installSystemSections } from './roles.mjs'
 import { installHookForms } from './hook-forms.mjs'
 import { installFoldTitles } from './fold-titles.mjs'
 import { installGoalRearm } from './goal-rearm.mjs'
@@ -24,7 +24,7 @@ const shellOf = () => (process.platform === 'win32' ? 'cmd.exe' : '/bin/sh')
 const shellArgsOf = (command) => (process.platform === 'win32' ? ['/c', command] : ['-c', command])
 
 export const name = 'blacksailflow-runtime'
-export const inject = ['tools', 'goals']
+export const inject = ['tools', 'goals', 'systemPrompt']
 
 const GOAL_ACTIONS = ['get', 'set', 'resume', 'pause', 'complete', 'block', 'clear']
 const TASK_STATUS = ['ready', 'running', 'blocked', 'done', 'failed']
@@ -291,6 +291,9 @@ const taskTools = (store) => {
           timeout: VERIFY_TIMEOUT_MS,
           maxBuffer: 8 * 1024 * 1024,
           windowsHide: true,
+          // cmd /c 后面整条命令必须原样交给 cmd：否则 Node 会加外层引号并转义内嵌双引号，
+          // cmd 再按空格拆参，node -e "..." 只收到半截字符串（Unterminated string constant）。
+          ...(process.platform === 'win32' ? { windowsVerbatimArguments: true } : {}),
         })
         exitCode = 0
         output = `${run.stdout ?? ''}${run.stderr ?? ''}`
@@ -387,7 +390,7 @@ const taskTools = (store) => {
         additionalProperties: false,
       },
       output: resultShape(),
-      async execute(args) {
+      async execute(args, exec) {
         return store.run(async () => {
           const board = await openBoard()
           const task = board.tasks.find((t) => t.id === args.id)
@@ -397,6 +400,7 @@ const taskTools = (store) => {
           const unmet = task.deps.filter((d) => !depDone(board, d))
           if (unmet.length) throw new Error(`unfinished dependencies: ${unmet.join(', ')}`)
           task.owner = args.owner
+          task.ownerSession = exec.agent.id
           task.status = 'running'
           task.revision += 1
           task.updatedAt = Date.now()
@@ -664,6 +668,7 @@ const publicTools = (config, store, storePath) => {
 }
 
 export function apply(ctx, config) {
+  installSystemSections(ctx)
   const storePath = config?.storePath ?? BOARD_PATH
   const store = createStore(storePath)
   if (config?.goals?.enabled !== false) {

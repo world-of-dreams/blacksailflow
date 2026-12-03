@@ -18,7 +18,7 @@
 | `<profile>/package.json` | `dependencies["@local/blacksailflow"]="link:<repo>/runtime-plugin"`；`dsh.profile.bundles` 追加 `@local/blacksailflow`（空数组时先补 `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`） | 安装器 |
 | `<profile>/node_modules/@local/blacksailflow` | 指向 `<repo>/runtime-plugin` 的 junction | 安装器 |
 | `<profile>/cordis.patch.yml` | **只**在缺 `hooks-claude-code` 行时插入带起止标记的装配块；插件行由 `runtime-plugin/cordis.patch.yml` 这个 bundle patch 自己 insert，**不要**再手写同 id 的 `blacksailflow` insert（会重复 id） | 安装器 |
-| `<profile>/hooks.json` | 三个事件：`SessionStart`、`UserPromptSubmit` → `task-discipline-hook.mjs`（带 `--event=…`）；`Stop` → `stop-autoloop.mjs`；命令形如 `"<node 绝对路径>" "<repo>/runtime-plugin/hooks/xxx.mjs"` | 安装器 |
+| `<profile>/hooks.json` | 只有一个事件：`Stop` → `stop-autoloop.mjs`；命令形如 `"<node 绝对路径>" "<repo>/runtime-plugin/hooks/xxx.mjs"`。常驻规则、需求闸门、档位不再走 hook 桥接，改由插件系统提示层 section 承担（`bsf:resident-rules` 650 / `bsf:requirement-gate` 660 / `bsf:mode` 670） | 安装器 |
 | `$DSH_HOME/skills/<name>/SKILL.md` | 8 个 `bsf-*` 技能，从 `<repo>/skills/bsf-*/SKILL.md` 逐字节复制 | 安装器 |
 | `$DSH_HOME/blacksailflow/manifest.json` | 任务表（唯一任务状态源）；不存在时建 `{rev:0,tasks:[],archived:[]}` | 安装器 |
 | `<profile>/bsf-install-state.json` | 安装状态（adopt 判断用，卸载时删除） | 安装器 |
@@ -52,7 +52,7 @@ node release/install.mjs --with-probe-preset                # 额外写探针 pr
 node release/verify-install.mjs
 ```
 
-逐项 PASS/FAIL，任一失败 `exit 1`。检查：插件入口与 bundle patch、profile 依赖/链接/bundles、装配块与 `hooks-claude-code` 行、三个 hook 事件脚本真实存在、任务表可读、8 个技能与源文件逐字节一致、安装状态文件、（可选）探针 preset。
+逐项 PASS/FAIL，任一失败 `exit 1`。检查：插件入口与 bundle patch、profile 依赖/链接/bundles、装配块与 `hooks-claude-code` 行、`Stop` 事件脚本真实存在（`hooks.json` 不再有 `SessionStart` / `UserPromptSubmit`）、任务表可读、8 个技能与源文件逐字节一致、安装状态文件、（可选）探针 preset。
 
 ## 4. 验收（脚本之外必须做一次手工）
 
@@ -75,7 +75,8 @@ node release/uninstall.mjs --restore   # 再把安装前备份覆盖回去
 
 - **改 `runtime-plugin/` 里的模块必须重启宿主**（已 import 的模块不会热替换）。
 - **改 `<profile>/cordis.patch.yml` 等 profile patch 必须重启**（文件改了不会热应用，已实测）。
-- 改 `hooks/*.md` 注入正文、改 `skills/bsf-*/SKILL.md` 后要重跑 `install.mjs`（它是逐字节复制），技能清单在新会话才刷新。
+- 改 `hooks/*.md` 注入正文：插件启动时读一次并缓存，**必须重启宿主**才生效（安装器不复制这些文件，`HOOK_DIR` 直接指向仓库 `hooks/`）。
+- 改 `skills/bsf-*/SKILL.md` 要重跑 `install.mjs`（逐字节复制到 `$DSH_HOME/skills/<name>/SKILL.md`），技能清单在新会话才刷新。
 
 ## 6. 文件地图（仓库内每个产品文件干什么）
 
@@ -87,24 +88,26 @@ LICENSE                          MIT
 
 runtime-plugin/
   index.js                       插件入口：bf_* 任务表工具、bf_brief 进度查询、hand 权限拦截
-  roles.mjs                      角色钩子：身份注入、按档命令面、tool-subagent 包装、直写拦截
-  hook-forms.mjs                 三种 hook 形态的解析与拼装
+  roles.mjs                      角色钩子：系统提示层 section（四块：常驻规则/需求闸门/回合锚/档位）、按档命令面、tool-subagent 包装、直写拦截
+  hook-forms.mjs                 来源分流（上行/回执）+ 二次判档 + bf_work_mode 工具
   fold-titles.mjs                已完成 hand 折叠
   goal-rearm.mjs                 会话重启后重新装配 goal
   paths.mjs                      唯一路径解析点（config > 环境变量 > 相对位置）
   cordis.patch.yml               bundle patch：插入 id=blacksailflow 一行（不含机器绝对路径）
   package.json                   插件清单（version 给 pack.mjs 用）
   icon.svg / locale/{en,zh}.json 插件图标与文案
-  hooks/task-discipline-hook.mjs 会话启动/每轮提示的身份与纪律注入 + hook 状态节流
+  hooks/task-discipline-hook.mjs 已退役（2026-11-17）：只留退役说明，hooks.json 不再引用；常驻规则改由插件 section 承担
   hooks/stop-autoloop.mjs        回合结束后决定是否继续自主循环
 
 hooks/
-  captain-charter.md               captain 身份与群边界条款（运行时注入）
-  mate-duties.md / hand-duties.md   mate / hand 职责正文
+  captain-charter.md               captain 身份与群边界条款（cross-group 档正文）
+  mate-duties.md / hand-duties.md   mate / hand 职责正文（现无注入路径，保留查阅）
   mode-single-task.md              hand 档工作方式（单任务）
   mode-single-group.md             mate 档工作方式（单群）
-  resident-rules.md                三档共用常驻规则（每轮注入 + 压缩后重锚）
-  untiered-guide.md                未定档会话的引导语
+  requirement-gate.md              需求闸门正文（bsf:requirement-gate 660：先复述六项、未批准只读）
+  resident-rules.md                三档共用常驻规则（bsf:resident-rules 650，系统提示层跨压缩持久）
+  turn-anchor.md                   回合约束摘要（bsf:turn-anchor 665 + 每用户回合末尾追加）
+  untiered-guide.md                未定档会话的引导语（bsf:mode 670 未定档分支）
 
 skills/bsf-*/SKILL.md             8 个 bsf-* 技能正文（安装器逐字节复制到 $DSH_HOME/skills/）
 preset-probe/

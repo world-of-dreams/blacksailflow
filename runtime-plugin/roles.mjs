@@ -11,19 +11,26 @@
  *   agent.inject(普通对象) 可用；agent.steer(普通对象) 可用；
  *   消息形状 { role:'user', content:[{type:'text',text}], source }。
  *
- * 开局不注入任何身份段：未定档只注入 hooks/untiered-guide.md；定档后按档注入
- * hooks/09（single-task）/ 10（single-group）/ 02（cross-group）正文 + 随档技能路由。
- * 本文件只负责"按档注入 / 按角色检查 / 按角色拦截"。
+ * 身份与档位走系统提示 section：全局 bsf:resident-rules / bsf:requirement-gate，
+ * 每 agent bsf:mode（未定档 = hooks/untiered-guide.md；定档 = 档正文 + 随档技能路由）。
+ * 本文件只负责"注册 section / 按档位检查 / 按角色拦截"。
  */
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
+import { join } from 'node:path'
 
-import { BOARD_PATH, HOOK_DIR, ROLE_PROBE_PATH } from './paths.mjs'
+import { BOARD_PATH, HOOK_DIR, HOOK_STATE_DIR, ROLE_PROBE_PATH } from './paths.mjs'
 
 /** 常驻规则唯一来源：与 runtime-plugin/hooks/task-discipline-hook.mjs 同一文件同一路径。 */
 const RESIDENT_FILE = `${HOOK_DIR}/resident-rules.md`
+/** 需求闸门唯一来源（全局 section bsf:requirement-gate）。 */
+const REQUIREMENT_FILE = `${HOOK_DIR}/requirement-gate.md`
+/** 回合锚唯一来源：系统提示 section bsf:turn-anchor 与每用户回合末尾追加的同一份文本。 */
+const TURN_ANCHOR_FILE = `${HOOK_DIR}/turn-anchor.md`
+/** section 注册探针：<DSH_HOME>/blacksailflow/system-sections.jsonl。 */
+const SYSTEM_SECTIONS_PATH = join(HOOK_STATE_DIR, 'system-sections.jsonl')
 
-/** 三档工作方式：档位决定注入的正文与技能路由；未定档不注入任何身份段。 */
+/** 三档工作方式：档位决定 bsf:mode 的正文与技能路由；未定档只给引导、无身份段。 */
 const WORK_MODE_FILE = {
   'single-task': `${HOOK_DIR}/mode-single-task.md`,
   'single-group': `${HOOK_DIR}/mode-single-group.md`,
@@ -160,9 +167,19 @@ function installSkillFilter(ctx, agent, role) {
   }
 }
 const SKILL_ROUTE = {
-  captain: '【可用技能】bsf-chart 切群、bsf-commission 派 mate、bsf-parrot 问需求、bsf-logbook 记录。不加载 mate/hand 的执行类技能。',
-  mate: '【可用技能】bsf-manifest 拆任务、bsf-chore 派 hand、bsf-livefire 交付前验证、bsf-scout 定位、bsf-parrot 问需求、bsf-logbook 记录。',
-  hand: '【可用技能】bsf-livefire 交付前验证（入口×输入×环境走用户路线）、bsf-scout 定位；其余按 mate 给的任务文字直接做，不加载管理与规划类技能。',
+  captain: '【可用技能】bsf-chart 切群、bsf-commission 派 mate、bsf-parrot 问需求、bsf-logbook 记录。不加载 mate/hand 的执行类技能。任务匹配技能时先调 skill 加载正文再动手。',
+  mate: '【可用技能】bsf-manifest 拆任务、bsf-chore 派 hand、bsf-livefire 交付前验证、bsf-scout 定位、bsf-parrot 问需求、bsf-logbook 记录。任务匹配技能时先调 skill 加载正文再动手。派 hand 用 subagent（spawn_teammate 是 Lead-only，必报错），任务的 owner 写 hand:<会话 id 前 8 位>。',
+  hand: '【可用技能】bsf-livefire 交付前验证（入口×输入×环境走用户路线）、bsf-scout 定位；其余按 mate 给的任务文字直接做，不加载管理与规划类技能。任务匹配技能时先调 skill 加载正文再动手。',
+}
+
+/**
+ * 压缩重锚正文：本会话已加载的技能名 + 重加载口径。
+ * 空集合返回空串（没有已加载技能就不挂 bsf:skill-anchor 段）。
+ */
+export function skillAnchorText(names) {
+  const list = [...(names ?? [])]
+  if (list.length === 0) return ''
+  return `【已加载技能】${list.join('、')}。这些技能的正文你读过，压缩后仍按它们正文的规则执行，不凭记忆改口径；任务再匹配到技能时，先调 skill 重新加载正文再动手。`
 }
 
 const hookTextCache = new Map()
@@ -196,23 +213,34 @@ export function guideText() {
 }
 
 /**
- * 档位组合文本（正文 + '\n\n' + 随档技能路由）：bf_work_mode set 与 agent/created
- * 已定档恢复共用这一个函数；全仓库只在这里拼接正文与路由。
+ * 档位组合文本（身份段 + 正文 + 随档技能路由）：bf_work_mode set 与已定档 agent/created 恢复共用；身份段按结构角色取。
+ * captain 的 cross-group 正文就是 captain-charter.md，同一文件只拼一次（去重见文件尾 identityText）。
  */
-export function modeInjectionText(mode) {
+export function modeInjectionText(mode, role) {
   const body = workModeText(mode)
-  return [body, SKILL_ROUTE[MODE_ROLE[mode]] ?? ''].filter(Boolean).join('\n\n')
+  return [identityText(role, mode), body, SKILL_ROUTE[role] ?? ''].filter(Boolean).join('\n\n')
 }
 
-/** 初始注入文本：已显式定档 → 当前档位组合文本；未定档 → hooks/13 引导。ctx 保留签名。 */
+/**
+ * 初始注入文本：已显式定档 → 当前档位组合文本（身份段 + '\n\n' + 正文 + '\n\n' + 随档技能路由）。
+ * 未显式定档时按角色分叉：hand / mate 注入角色默认档位，同样带身份段与随档路由（子代理不会自己
+ * bf_work_mode set，不注入就永远没有身份段与路由）。
+ * captain（root）仍走未定档引导，定档由用户拍板，保持 design-04 的开局语义。
+ */
 export function initialInjectionText(ctx, agent) {
   const stored = agent?.id ? workModeBySession.get(agent.id) : undefined
-  return stored ? modeInjectionText(stored.mode) : guideText()
+  const role = classify(ctx, agent)
+  if (stored) return modeInjectionText(stored.mode, role)
+  if (role === 'hand' || role === 'mate') {
+    const text = modeInjectionText(DEFAULT_WORK_MODE[role], role)
+    if (text) return text
+  }
+  return guideText()
 }
 
 let residentCache
 
-/** hooks/resident-rules.md 正文（去掉标题行）；压缩重锚与常驻注入读同一文件。 */
+/** hooks/resident-rules.md 正文（去掉标题行）；全局 section bsf:resident-rules 读同一文件。 */
 export function residentRulesText() {
   if (residentCache !== undefined) return residentCache
   try {
@@ -227,6 +255,57 @@ export function residentRulesText() {
   return residentCache
 }
 
+/** hooks/requirement-gate.md 正文（全局 section bsf:requirement-gate）。 */
+export function requirementGateText() {
+  return hookText(REQUIREMENT_FILE)
+}
+
+let turnAnchorCache
+
+/** hooks/turn-anchor.md 正文（全局 section bsf:turn-anchor 与每用户回合末尾共用）。 */
+export function turnAnchorText() {
+  if (turnAnchorCache !== undefined) return turnAnchorCache
+  turnAnchorCache = hookText(TURN_ANCHOR_FILE)
+  return turnAnchorCache
+}
+
+/** 探针：每次注册 section 追加一行；目录不存在就建。 */
+function recordSections(agentId, sections) {
+  const names = sections.map((section) => ({
+    name: section.name,
+    order: section.order,
+    bytes: Buffer.byteLength(String(section.text ?? ''), 'utf8'),
+  }))
+  try {
+    mkdirSync(HOOK_STATE_DIR, { recursive: true })
+    appendFileSync(SYSTEM_SECTIONS_PATH, `${JSON.stringify({ at: new Date().toISOString(), agentId, names })}\n`, 'utf8')
+  } catch {
+    // 探针失败不影响注册。
+  }
+}
+
+/** 全局 section：常驻规则 650、需求闸门 660、回合锚 665；只在插件 apply 期注册一次。 */
+export function installSystemSections(ctx) {
+  const sections = [
+    { name: 'bsf:resident-rules', order: 650, text: residentRulesText() },
+    { name: 'bsf:requirement-gate', order: 660, text: requirementGateText() },
+    { name: 'bsf:turn-anchor', order: 665, text: turnAnchorText() },
+  ]
+  for (const section of sections) ctx.systemPrompt.section(section)
+  recordSections('(global)', sections)
+}
+
+/** 每 agent 的 bsf:mode section：同一 agent 重复注册先 dispose 旧的。 */
+const modeSectionDisposers = new WeakMap()
+
+function registerModeSection(agent, text) {
+  const dispose = modeSectionDisposers.get(agent)
+  if (typeof dispose === 'function') dispose()
+  const section = { name: 'bsf:mode', order: 670, text }
+  modeSectionDisposers.set(agent, agent.ctx.systemPrompt.section(section))
+  recordSections(agent.id, [section])
+}
+
 /** 当前会话档位：显式 set 优先，没有就按角色默认（默认档位只用于回合自检）。 */
 export function workModeState(agent, role) {
   const stored = agent?.id ? workModeBySession.get(agent.id) : undefined
@@ -234,19 +313,11 @@ export function workModeState(agent, role) {
   return { mode: DEFAULT_WORK_MODE[role] ?? 'single-task', group: null, source: 'default' }
 }
 
-/** 当前可用技能路由：显式 set 的档位按档位角色算，未定档按结构角色算（供每用户回合重锚）。 */
-export function skillRouteFor(ctx, agent) {
-  const role = classify(ctx, agent)
-  const { mode, source } = workModeState(agent, role)
-  const routeRole = source === 'explicit' ? MODE_ROLE[mode] ?? role : role
-  return SKILL_ROUTE[routeRole] ?? ''
-}
-
-/** set：记下本会话档位，并追加注入该档组合文本（正文 + 随档路由）；切换不清除已注入内容。 */
-export function applyWorkMode(agent, mode, group) {
-  const text = modeInjectionText(mode)
+/** set：记下本会话档位，并把 bsf:mode section 换成该档组合文本（身份段 + 正文 + 随档路由）。 */
+export function applyWorkMode(agent, mode, group, role) {
+  const text = modeInjectionText(mode, role)
   if (!text) throw new Error(`work mode text is missing for ${mode}`)
-  agent.inject(message(text))
+  registerModeSection(agent, text)
   workModeBySession.set(agent.id, { mode, group: group ?? null })
   return { mode, group: group ?? null, source: 'explicit' }
 }
@@ -351,6 +422,9 @@ function groupScopeText(ctx, agent, tasks, group, sentToLead) {
   return texts.join('\n\n')
 }
 
+/** single-task 回合结束的固定要求：hand 交接行。 */
+const HAND_HANDOVER = '交回时必须带结论、证据（命令/退出码/产物）、未解决项；没达标就继续修，或写清卡在哪、等谁。'
+
 /** single-task：本会话名下 running 任务。 */
 function taskScopeText(ctx, agent, tasks) {
   const sessionId = typeof agent?.id === 'string' ? agent.id : ''
@@ -361,7 +435,7 @@ function taskScopeText(ctx, agent, tasks) {
   return `回合结束前：任务表还有 ${running.length} 个进行中的任务（${running
     .slice(0, 5)
     .map((task) => task.id)
-    .join('、')}）。交回时必须带结论、证据（命令/退出码/产物）、未解决项；没达标就继续修，或写清卡在哪、等谁。`
+    .join('、')}）。`
 }
 
 /** mate 回合结束的固定要求：无未派、无 blocked 时也要带上，合并进同一条 steer。 */
@@ -372,18 +446,19 @@ const CAPTAIN_LOGBOOK = '回合结束前：用 bsf-logbook 记录本轮决策与
 /** mate 回合结束的固定要求：与证据行合并成同一条 steer。 */
 const MATE_LOGBOOK = '回合结束前：用 bsf-logbook 记录本群进度与结论（做了什么 / 证据 / 剩下什么）。'
 
-/** 回合结束时的检查文案；返回空串表示不拦。档位由显式 set 或角色默认映射决定。 */
+/** 回合结束时的检查文案；后缀按档位选，未定档只查本会话 running、不注入 logbook 行。 */
 function turnCheckText(ctx, role, agent, sentToLead) {
   const board = readBoard()
   const tasks = Array.isArray(board?.tasks) ? board.tasks : []
-  const { mode, group } = workModeState(agent, role)
+  const { mode, group, source } = workModeState(agent, role)
   let base = ''
-  if (mode === 'cross-group') base = captainScopeText(tasks)
-  else if (mode === 'single-group') base = groupScopeText(ctx, agent, tasks, group, sentToLead)
+  if (source === 'explicit' && mode === 'cross-group') base = captainScopeText(tasks)
+  else if (source === 'explicit' && mode === 'single-group') base = groupScopeText(ctx, agent, tasks, group, sentToLead)
   else base = taskScopeText(ctx, agent, tasks)
-  if (role === 'captain') return [base, CAPTAIN_LOGBOOK].filter(Boolean).join('\n\n')
-  if (role === 'mate') return [base, MATE_EVIDENCE, MATE_LOGBOOK].filter(Boolean).join('\n\n')
-  return base
+  if (source !== 'explicit') return base ? [base, HAND_HANDOVER].join('\n\n') : ''
+  if (mode === 'cross-group') return [base, CAPTAIN_LOGBOOK].filter(Boolean).join('\n\n')
+  if (mode === 'single-group') return [base, MATE_EVIDENCE, MATE_LOGBOOK].filter(Boolean).join('\n\n')
+  return [base, HAND_HANDOVER].filter(Boolean).join('\n\n')
 }
 
 export function installRoleHooks(ctx, config = {}) {
@@ -393,8 +468,31 @@ export function installRoleHooks(ctx, config = {}) {
   const skillLayersEnabled = config.skillLayers !== false
   const roleOf = new WeakMap()
   const steered = new Map()
+  /** 本会话已通过 skill 工具加载过的技能名（agent.id → Set）；压缩重锚与回合提示读它。 */
+  const loadedSkills = new Map()
+  /** bsf:skill-anchor section 的 disposer（每个 agent 一个）。 */
+  const skillAnchorDisposers = new WeakMap()
   /** 本回合内已向 lead 发过 send_message 的 agent；每次 turn-stopping 消费并清空。 */
   const uplinkSent = new Set()
+  /** C2 交回格式提醒计数（agent.id → 次数），同一 hand 最多拦 2 次。 */
+  const handReminders = new Map()
+
+  /** 把已加载技能写进每步重发的 bsf:skill-anchor 系统段；空则摘掉该段。 */
+  function refreshSkillAnchor(agent) {
+    if (!agent?.ctx?.systemPrompt?.section) return
+    try {
+      const previous = skillAnchorDisposers.get(agent)
+      if (typeof previous === 'function') previous()
+      skillAnchorDisposers.delete(agent)
+      const text = skillAnchorText(loadedSkills.get(agent?.id) ?? new Set())
+      if (!text) return
+      const section = { name: 'bsf:skill-anchor', order: 675, text }
+      skillAnchorDisposers.set(agent, agent.ctx.systemPrompt.section(section))
+      recordSections(agent.id, [section])
+    } catch {
+      // 注册失败退回一次性目录，不影响本次工具调用。
+    }
+  }
 
   // 技能目录按层裁剪：dsh-tool-skill 在每个 step 的 agent/pre-step 里现算目录消息；
   // prepend 让我们位于其外层，await next() 后改最终消息。只改文本、不动 source.entries。
@@ -404,9 +502,11 @@ export function installRoleHooks(ctx, config = {}) {
       async ({ agent, messages }, next) => {
         const decision = await next()
         if (!skillLayersEnabled || decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
-        const role = agent ? (roleOf.get(agent) ?? classify(ctx, agent)) : undefined
-        if (!role) return decision
-        const filtered = filterSkillMessages(decision.messages, HIDDEN_SKILLS[role] ?? [])
+        if (!agent) return decision
+        const role = roleOf.get(agent) ?? classify(ctx, agent)
+        const { mode, source } = workModeState(agent, role)
+        if (source !== 'explicit') return decision
+        const filtered = filterSkillMessages(decision.messages, HIDDEN_SKILLS[MODE_ROLE[mode]] ?? [])
         return filtered === undefined ? decision : { ...decision, messages: filtered }
       },
       { prepend: true },
@@ -414,7 +514,7 @@ export function installRoleHooks(ctx, config = {}) {
   )
 
   ctx.effect(() =>
-    ctx.on('agent/created', ({ agent, source }) => {
+    ctx.on('agent/created', ({ agent }) => {
       const role = classify(ctx, agent)
       roleOf.set(agent, role)
       // 真隐藏需要 provider 在插件 apply 期注册进目标 scope；agent/created 时动态注册会破坏该 agent，
@@ -423,11 +523,7 @@ export function installRoleHooks(ctx, config = {}) {
       if (!identityEnabled) return
       const text = initialInjectionText(ctx, agent)
       if (!text) return
-      try {
-        agent.inject(message(text))
-      } catch {
-        // 注入失败不阻塞创建。
-      }
+      registerModeSection(agent, text)
     }),
   )
 
@@ -437,7 +533,7 @@ export function installRoleHooks(ctx, config = {}) {
       const role = roleOf.get(agent) ?? classify(ctx, agent)
       const sentToLead = uplinkSent.has(agent)
       uplinkSent.delete(agent)
-      const text = turnCheckText(ctx, role, agent, sentToLead)
+      const text = turnCheckWithMateDispatch(() => turnCheckText(ctx, role, agent, sentToLead), role, agent)
       if (!text) return
       const key = agent?.id ?? 'unknown'
       const now = Date.now()
@@ -454,14 +550,63 @@ export function installRoleHooks(ctx, config = {}) {
 
   ctx.effect(() =>
     ctx.on('tools/pre-execute', async (exec, next) => {
-      if (exec.agent && String(exec.name ?? '') === 'send_message' && sendMessageToLead(exec)) {
-        uplinkSent.add(exec.agent)
+      if (exec.agent) countToolCall(exec)
+      if (exec.agent && String(exec.name ?? '') === 'send_message' && sendMessageToLead(exec)) uplinkSent.add(exec.agent)
+      // 上两行：本回合工具计数（subagent/subagent_fork 记派 hand，write/edit/pwsh 等记自己动手）+ 上行标记。
+      // 记录本会话加载过的技能：正文是一次性消息，压缩后会丢，靠 bsf:skill-anchor 每步重发名字与口径。
+      if (exec.agent && String(exec.name ?? '') === 'skill') {
+        const skillName = String((exec.arguments ?? exec.args)?.name ?? '').trim()
+        if (skillName) {
+          const loaded = loadedSkills.get(exec.agent.id) ?? new Set()
+          loaded.add(skillName)
+          loadedSkills.set(exec.agent.id, loaded)
+          refreshSkillAnchor(exec.agent)
+          // 探针：确认 skill 分支真的在实机跑到，以及 agent.ctx 是否可注册 section。
+          try {
+            mkdirSync(HOOK_STATE_DIR, { recursive: true })
+            appendFileSync(
+              join(HOOK_STATE_DIR, 'skill-anchor-probe.jsonl'),
+              `${JSON.stringify({
+                at: new Date().toISOString(),
+                sessionId: exec.agent?.id ?? null,
+                skill: skillName,
+                hasCtx: Boolean(exec.agent?.ctx?.systemPrompt?.section),
+              })}\n`,
+              'utf8',
+            )
+          } catch {
+            // 探针失败不影响主流程。
+          }
+        }
       }
       const role = exec.agent ? (roleOf.get(exec.agent) ?? classify(ctx, exec.agent)) : undefined
       if (!guardEnabled) return next()
-      if (role !== 'hand') return next()
       const name = String(exec.name ?? '')
       const args = exec.arguments ?? exec.args
+      if (role !== 'hand') return role === 'mate' ? matePreExecute(name, args, next) : next()
+      // C2（2026-11-19）：交回结构校验。hand 给 lead 的消息缺「结论/证据/未解决项」时先拒，
+      // 最多提醒 2 次后放行，避免 model 反复重发把回合卡死。
+      // 实机参数有两种形态：`{target:'lead'}`（agent-team 工具）与 `{agent_id:'<lead 会话 id>'}`（子代理通道），都要认。
+      const target = String(args?.target ?? '')
+      const reachedLead = target === 'lead' || target === '主代理' || (target === '' && Boolean(args?.agent_id || args?.target_id))
+      if (name === 'send_message' && reachedLead) {
+        const handedBack = String(args?.message ?? '')
+        const complete =
+          handedBack.includes('结论') &&
+          handedBack.includes('未解决项') &&
+          (/exit|退出码|exitCode/i.test(handedBack) || /node\s|pwsh|PowerShell/i.test(handedBack))
+        if (!complete) {
+          const key = exec.agent?.id ?? 'unknown'
+          const reminded = handReminders.get(key) ?? 0
+          if (reminded < 2) {
+            handReminders.set(key, reminded + 1)
+            return {
+              kind: 'deny',
+              reason: '交回格式不全：必须带「结论」「证据（命令 + 退出码 + 产物路径）」「未解决项」三样再发；缺哪样补哪样。',
+            }
+          }
+        }
+      }
       const denial = name.startsWith('bf_') ? handToolDenial(name, args) : undefined
       if (denial) return { kind: 'deny', reason: denial }
       if (name.startsWith('bf_')) return next()
@@ -469,7 +614,7 @@ export function installRoleHooks(ctx, config = {}) {
       return {
         kind: 'deny',
         reason:
-          'hand 不能直接改任务表文件。写：bf_manifest_update（只改 status / evidence）；读：bf_manifest_list。归档与验收口径由 mate 改。',
+          '任务表读写都走 bf_*（列 bf_manifest_list；改 bf_manifest_update 的 status/evidence；归档与 acceptance 归 mate）。',
       }
     }),
   )
@@ -509,4 +654,72 @@ export function installRoleProbe(ctx) {
       }
     }),
   )
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 身份段 / mate 认领拦截 / 回合派 hand 计数（2026-12-01 新增）
+// 这些函数固定追加在文件尾：docs/design/hooks/HOOKS.md 用 file:line 引用本文件，
+// 上面的行号必须保持不动，所以新代码不插进正文区（函数声明在本模块内可从任意位置调用）。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 结构角色 → 身份段文件；captain 的身份段与 cross-group 档正文是同一个文件，拼接时只留一份。 */
+const IDENTITY_FILE = {
+  captain: `${HOOK_DIR}/captain-charter.md`,
+  mate: `${HOOK_DIR}/mate-duties.md`,
+  hand: `${HOOK_DIR}/hand-duties.md`,
+}
+
+/** 身份段正文：role 无对应文件、或与档正文是同一文件（captain + cross-group）时返回空串。 */
+function identityText(role, mode) {
+  const file = IDENTITY_FILE[role]
+  if (!file || file === WORK_MODE_FILE[mode]) return ''
+  return hookText(file)
+}
+
+/** mate 认领/写 owner 的统一拒绝理由（用户 2026-12-01 拍板：只拦认领这一刀，不拦命令与写文件）。 */
+const MATE_CLAIM_DENY = 'mate 不认领任务：派活用 subagent，任务 owner 写 hand:<hand 会话 id 前 8 位>；认领归 hand。'
+
+/**
+ * mate 的 tools/pre-execute 分支：bf_manifest_claim 一律拒绝；
+ * bf_manifest_add / bf_manifest_update 带 owner 且不以 hand: 开头时拒绝（owner 只能 hand:<前缀> 或留空）。
+ */
+function matePreExecute(name, args, next) {
+  const owner = args?.owner === undefined || args?.owner === null ? '' : String(args.owner).trim()
+  if (name === 'bf_manifest_claim') return { kind: 'deny', reason: MATE_CLAIM_DENY }
+  if ((name === 'bf_manifest_add' || name === 'bf_manifest_update') && owner && !owner.startsWith('hand:'))
+    return { kind: 'deny', reason: MATE_CLAIM_DENY }
+  return next()
+}
+
+/** 每 agent 本回合的工具调用计数：hand = 派 hand 次数，self = 自己动手次数；turn-stopping 读后清零。 */
+const turnCounts = new Map()
+const TURN_HAND_TOOLS = new Set(['subagent', 'subagent_fork'])
+const TURN_SELF_TOOLS = new Set(['write', 'edit', 'pwsh', 'bash', 'terminal', 'multi_edit', 'apply_patch'])
+
+function countToolCall(exec) {
+  const id = exec?.agent?.id
+  const name = String(exec?.name ?? '')
+  const bucket = TURN_HAND_TOOLS.has(name) ? 'hand' : TURN_SELF_TOOLS.has(name) ? 'self' : ''
+  if (!id || !bucket) return
+  const counts = turnCounts.get(id) ?? { hand: 0, self: 0 }
+  counts[bucket] += 1
+  turnCounts.set(id, counts)
+}
+
+/** mate 没派 hand、自己动手时的回合提醒；times = 本回合自己动手次数。 */
+function mateHandReminder(times) {
+  return `本回合你自己动手 ${times} 次，没有派过 hand。超过 30 秒的活一律派 hand：subagent + owner=hand:<前 8 位>；bf_manifest_claim 不给你用。`
+}
+
+/**
+ * 回合自检包装：先取原有文案（turnCheckText），再按本回合计数给 mate 追加派 hand 提醒；
+ * 两个计数在这里无条件清零（提醒发出、没有提醒、被 3 次/10 分钟频控吞掉，都算本回合结束），下回合重算。
+ */
+function turnCheckWithMateDispatch(baseText, role, agent) {
+  const id = agent?.id ?? 'unknown'
+  const counts = turnCounts.get(id) ?? { hand: 0, self: 0 }
+  turnCounts.delete(id)
+  const text = baseText()
+  const reminder = role === 'mate' && counts.hand === 0 && counts.self > 0 ? mateHandReminder(counts.self) : ''
+  return [text, reminder].filter(Boolean).join('\n\n')
 }

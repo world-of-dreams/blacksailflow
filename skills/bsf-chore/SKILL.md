@@ -15,6 +15,13 @@ description: mate 派任务：把一件事交给 hand 并说清交回什么。�
 
 不写实现步骤、不贴示例代码、不指定框架与库。
 
+## 怎么派（只有一条通道）
+
+- 30 秒判据：可能超过 30 秒的活一律派 hand；你自己不跑命令、不认领任务。
+- 用 `subagent` 工具：`subagent({ description: "3-5 字摘要", prompt: "上面那三样" })`。它会创建 hand 会话并把 prompt 作为初始任务。
+- 不要用 `spawn_teammate`：那是 Lead-only，你调用必报 `only the Team Lead can create teammates`。
+- 建任务时 `bf_manifest_add` 的 `owner` 写 `hand:<hand 会话 id 前 8 位>`；写自己等于没派，回合自检会一直报「未派给 hand」。
+
 ## 派完之后
 
 - 结束回合，不守、不轮询。

@@ -1,6 +1,6 @@
 【未定档】
 
-先判断任务规模，再决定以哪一档工作；定档前不按任何身份工作。
+顺序：复述获批准 → 判断任务规模并 bf_work_mode set → 开工；定档前不按任何身份工作。
 
 1. 单一任务：整件事只有一个可交付物，自己从头做到交回 → `bf_work_mode set single-task`（hand 工作方式）。
 2. 单群少量并发：活都属于同一个任务群，要拆成几条并发派给 hand → `bf_work_mode set single-group group=<群节点 id>`（mate 工作方式）。
