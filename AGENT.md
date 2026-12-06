@@ -18,7 +18,7 @@
 | `<profile>/package.json` | `dependencies["@local/blacksailflow"]="link:<repo>/runtime-plugin"`；`dsh.profile.bundles` 追加 `@local/blacksailflow`（空数组时先补 `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`） | 安装器 |
 | `<profile>/node_modules/@local/blacksailflow` | 指向 `<repo>/runtime-plugin` 的 junction | 安装器 |
 | `<profile>/cordis.patch.yml` | **只**在缺 `hooks-claude-code` 行时插入带起止标记的装配块；插件行由 `runtime-plugin/cordis.patch.yml` 这个 bundle patch 自己 insert，**不要**再手写同 id 的 `blacksailflow` insert（会重复 id） | 安装器 |
-| `<profile>/hooks.json` | 只有一个事件：`Stop` → `stop-autoloop.mjs`；命令形如 `"<node 绝对路径>" "<repo>/runtime-plugin/hooks/xxx.mjs"`。常驻规则、需求闸门、档位不再走 hook 桥接，改由插件系统提示层 section 承担（`bsf:resident-rules` 650 / `bsf:requirement-gate` 660 / `bsf:mode` 670） | 安装器 |
+| `<profile>/hooks.json` | 只有一个事件：`Stop` → `stop-autoloop.mjs`；命令形如 `"<node 绝对路径>" "<repo>/runtime-plugin/hooks/xxx.mjs"`。常驻规则、档位不再走 hook 桥接，改由插件系统提示层 section 承担（`bsf:resident-rules` 650 / `bsf:mode` 670） | 安装器 |
 | `$DSH_HOME/skills/<name>/SKILL.md` | 8 个 `bsf-*` 技能，从 `<repo>/skills/bsf-*/SKILL.md` 逐字节复制 | 安装器 |
 | `$DSH_HOME/blacksailflow/manifest.json` | 任务表（唯一任务状态源）；不存在时建 `{rev:0,tasks:[],archived:[]}` | 安装器 |
 | `<profile>/bsf-install-state.json` | 安装状态（adopt 判断用，卸载时删除） | 安装器 |
@@ -104,9 +104,7 @@ hooks/
   mate-duties.md / hand-duties.md   mate / hand 职责正文（现无注入路径，保留查阅）
   mode-single-task.md              hand 档工作方式（单任务）
   mode-single-group.md             mate 档工作方式（单群）
-  requirement-gate.md              需求闸门正文（bsf:requirement-gate 660：先复述六项、未批准只读）
-  resident-rules.md                三档共用常驻规则（bsf:resident-rules 650，系统提示层跨压缩持久）
-  turn-anchor.md                   回合约束摘要（bsf:turn-anchor 665 + 每用户回合末尾追加）
+  resident-rules.md                三档共用常驻规则（bsf:resident-rules 650；2026-12-05 起为自然语言版，无 R/G 编号）
   untiered-guide.md                未定档会话的引导语（bsf:mode 670 未定档分支）
 
 skills/bsf-*/SKILL.md             8 个 bsf-* 技能正文（安装器逐字节复制到 $DSH_HOME/skills/）

@@ -11,24 +11,20 @@
  *   agent.inject(普通对象) 可用；agent.steer(普通对象) 可用；
  *   消息形状 { role:'user', content:[{type:'text',text}], source }。
  *
- * 身份与档位走系统提示 section：全局 bsf:resident-rules / bsf:requirement-gate，
+ * 身份与档位走系统提示 section：全局 bsf:resident-rules，
  * 每 agent bsf:mode（未定档 = hooks/untiered-guide.md；定档 = 档正文 + 随档技能路由）。
  * 本文件只负责"注册 section / 按档位检查 / 按角色拦截"。
+ * 所有 DSH seam（ctx.on / ctx.get / systemPrompt.section）走 dsh-adapter.mjs。
  */
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 
-import { BOARD_PATH, HOOK_DIR, HOOK_STATE_DIR, ROLE_PROBE_PATH } from './paths.mjs'
+import { getService, onEvent, recordError, registerSection, removeSection } from './dsh-adapter.mjs'
+import { BOARD_PATH, HOOK_DIR, HOOK_STATE_DIR, REPO_DIR, ROLE_PROBE_PATH } from './paths.mjs'
 
 /** 常驻规则唯一来源：与 runtime-plugin/hooks/task-discipline-hook.mjs 同一文件同一路径。 */
 const RESIDENT_FILE = `${HOOK_DIR}/resident-rules.md`
-/** 需求闸门唯一来源（全局 section bsf:requirement-gate）。 */
-const REQUIREMENT_FILE = `${HOOK_DIR}/requirement-gate.md`
-/** 回合锚唯一来源：系统提示 section bsf:turn-anchor 与每用户回合末尾追加的同一份文本。 */
-const TURN_ANCHOR_FILE = `${HOOK_DIR}/turn-anchor.md`
-/** section 注册探针：<DSH_HOME>/blacksailflow/system-sections.jsonl。 */
-const SYSTEM_SECTIONS_PATH = join(HOOK_STATE_DIR, 'system-sections.jsonl')
 
 /** 三档工作方式：档位决定 bsf:mode 的正文与技能路由；未定档只给引导、无身份段。 */
 const WORK_MODE_FILE = {
@@ -143,7 +139,8 @@ function installSkillFilter(ctx, agent, role) {
   const hidden = HIDDEN_SKILLS[role] ?? []
   if (hidden.length === 0) return
   try {
-    const scopedSkills = agent?.ctx?.get?.('skills') ?? ctx.get('skills')
+    const scopedCtx = agent?.ctx && typeof agent.ctx.get === 'function' ? agent.ctx : ctx
+    const scopedSkills = getService(scopedCtx, 'skills')
     if (!scopedSkills?.registerProvider) return
     const candidates = hidden.map((name) => ({
       name,
@@ -162,13 +159,13 @@ function installSkillFilter(ctx, agent, role) {
         return undefined
       },
     }))
-  } catch {
-    // 注册失败时退化为【可用技能】路由指引。
+  } catch (error) {
+    recordError('skill-filter', role, error?.message ?? error)
   }
 }
 const SKILL_ROUTE = {
   captain: '【可用技能】bsf-chart 切群、bsf-commission 派 mate、bsf-parrot 问需求、bsf-logbook 记录。不加载 mate/hand 的执行类技能。任务匹配技能时先调 skill 加载正文再动手。',
-  mate: '【可用技能】bsf-manifest 拆任务、bsf-chore 派 hand、bsf-livefire 交付前验证、bsf-scout 定位、bsf-parrot 问需求、bsf-logbook 记录。任务匹配技能时先调 skill 加载正文再动手。派 hand 用 subagent（spawn_teammate 是 Lead-only，必报错），任务的 owner 写 hand:<会话 id 前 8 位>。',
+  mate: '【可用技能】bsf-manifest 拆任务、bsf-chore 派 hand、bsf-livefire 交付前验证、bsf-scout 定位、bsf-parrot 问需求、bsf-logbook 记录。任务匹配技能时先调 skill 加载正文再动手。派 hand 用 subagent；captain 派 mate 用 bf_dispatch_goal。任务的 owner 写 hand:<会话 id 前 8 位>。',
   hand: '【可用技能】bsf-livefire 交付前验证（入口×输入×环境走用户路线）、bsf-scout 定位；其余按 mate 给的任务文字直接做，不加载管理与规划类技能。任务匹配技能时先调 skill 加载正文再动手。',
 }
 
@@ -184,7 +181,7 @@ export function skillAnchorText(names) {
 
 const hookTextCache = new Map()
 
-/** 读 hook 文件正文：去掉 '# ' 标题行后 trim；文件缺失返回空串。 */
+/** 读 hook 文件正文：去掉 '# ' 标题行后 trim；文件缺失记 errors 并返回空串。 */
 function hookText(file) {
   if (hookTextCache.has(file)) return hookTextCache.get(file)
   let text = ''
@@ -194,7 +191,8 @@ function hookText(file) {
       .filter((line) => !line.startsWith('# '))
       .join('\n')
       .trim()
-  } catch {
+  } catch (error) {
+    recordError('hook-text', file, error?.message ?? error)
     text = ''
   }
   hookTextCache.set(file, text)
@@ -249,61 +247,73 @@ export function residentRulesText() {
       .filter((line) => !line.startsWith('# '))
       .join('\n')
       .trim()
-  } catch {
+  } catch (error) {
+    recordError('hook-text', RESIDENT_FILE, error?.message ?? error)
     residentCache = ''
   }
   return residentCache
 }
 
-/** hooks/requirement-gate.md 正文（全局 section bsf:requirement-gate）。 */
-export function requirementGateText() {
-  return hookText(REQUIREMENT_FILE)
-}
+/**
+ * section 注册失败的降级路径：每用户回合用 agent/pre-step 往本步消息追加同一文本。
+ * 只在该事件可注册时生效（onEvent 返回 true）；事件也不可用时记 errors。
+ */
+const preStepFallbacks = new Map()
+let preStepFallbackRegistered = false
+let preStepFallbackTried = false
 
-let turnAnchorCache
-
-/** hooks/turn-anchor.md 正文（全局 section bsf:turn-anchor 与每用户回合末尾共用）。 */
-export function turnAnchorText() {
-  if (turnAnchorCache !== undefined) return turnAnchorCache
-  turnAnchorCache = hookText(TURN_ANCHOR_FILE)
-  return turnAnchorCache
-}
-
-/** 探针：每次注册 section 追加一行；目录不存在就建。 */
-function recordSections(agentId, sections) {
-  const names = sections.map((section) => ({
-    name: section.name,
-    order: section.order,
-    bytes: Buffer.byteLength(String(section.text ?? ''), 'utf8'),
-  }))
-  try {
-    mkdirSync(HOOK_STATE_DIR, { recursive: true })
-    appendFileSync(SYSTEM_SECTIONS_PATH, `${JSON.stringify({ at: new Date().toISOString(), agentId, names })}\n`, 'utf8')
-  } catch {
-    // 探针失败不影响注册。
+function installPreStepFallback(ctx, id, text) {
+  if (!text) return false
+  const texts = preStepFallbacks.get(id) ?? []
+  if (!texts.includes(text)) texts.push(text)
+  preStepFallbacks.set(id, texts)
+  if (preStepFallbackRegistered) return true
+  if (preStepFallbackTried) return false
+  preStepFallbackTried = true
+  preStepFallbackRegistered = onEvent(ctx, 'agent/pre-step', async ({ agent, messages }, next) => {
+    const downstream = await next()
+    if (downstream?.kind !== 'enter') return downstream
+    // 每回合一次：tool continuation 的批次没有 user 来源消息，不重复追加。
+    if (!Array.isArray(messages) || !messages.some((candidate) => candidate?.source?.kind === 'user')) return downstream
+    const own = preStepFallbacks.get(agent?.id ?? 'unknown') ?? []
+    const global = preStepFallbacks.get('(global)') ?? []
+    const injected = [...new Set([...global, ...own])]
+    if (injected.length === 0) return downstream
+    return { ...downstream, messages: [...(downstream.messages ?? []), ...injected.map(message)] }
+  })
+  if (!preStepFallbackRegistered) {
+    recordError('section-fallback', 'agent/pre-step', 'agent/pre-step is unavailable; section text has no injection path')
   }
+  return preStepFallbackRegistered
 }
 
-/** 全局 section：常驻规则 650、需求闸门 660、回合锚 665；只在插件 apply 期注册一次。 */
+/**
+ * 全局 section：常驻规则 650、用户现行指令台账 655；只在插件 apply 期注册一次。
+ * apply 期 systemPrompt 服务可能尚未就绪（LA-020：实测 bsf:orders 注册数为 0），
+ * 因此 orders 不再按服务存在性跳过：先尝试注册 section，失败走每回合 pre-step 注入。
+ */
 export function installSystemSections(ctx) {
   const sections = [
     { name: 'bsf:resident-rules', order: 650, text: residentRulesText() },
-    { name: 'bsf:requirement-gate', order: 660, text: requirementGateText() },
-    { name: 'bsf:turn-anchor', order: 665, text: turnAnchorText() },
+    { name: 'bsf:orders', order: 655, text: ordersText() },
   ]
-  for (const section of sections) ctx.systemPrompt.section(section)
-  recordSections('(global)', sections)
+  for (const section of sections) {
+    if (!registerSection(ctx, null, section)) installPreStepFallback(ctx, '(global)', section.text)
+  }
 }
 
-/** 每 agent 的 bsf:mode section：同一 agent 重复注册先 dispose 旧的。 */
-const modeSectionDisposers = new WeakMap()
+/** 每 agent 的 bsf:mode section：同一 agent 重复注册先 dispose 旧的（由 adapter 按 agent.id 记 disposer）。 */
+// 以 agent.id 为键而不是对象：agent/created 的 agent、工具调用里的 exec.agent、
+// 以及 bf_work_mode 传进来的对象可能不是同一个引用，WeakMap 会让旧 disposer 丢掉，
+// 触发宿主 "prompt section bsf:mode is already registered in this scope"。
+/** 最近一次 install 用的 ctx：applyWorkMode 是公开函数（工具与 evidence 脚本调用），签名里没有 ctx。 */
+let pluginCtx
 
 function registerModeSection(agent, text) {
-  const dispose = modeSectionDisposers.get(agent)
-  if (typeof dispose === 'function') dispose()
   const section = { name: 'bsf:mode', order: 670, text }
-  modeSectionDisposers.set(agent, agent.ctx.systemPrompt.section(section))
-  recordSections(agent.id, [section])
+  if (pluginCtx && registerSection(pluginCtx, agent, section)) return
+  // section 注册失败：回退为每回合 agent/pre-step 注入同一文本（事件不可用则记 errors）。
+  installPreStepFallback(pluginCtx, agent?.id ?? 'unknown', text)
 }
 
 /** 当前会话档位：显式 set 优先，没有就按角色默认（默认档位只用于回合自检）。 */
@@ -314,9 +324,10 @@ export function workModeState(agent, role) {
 }
 
 /** set：记下本会话档位，并把 bsf:mode section 换成该档组合文本（身份段 + 正文 + 随档路由）。 */
-export function applyWorkMode(agent, mode, group, role) {
+export function applyWorkMode(agent, mode, group, role, ctx = pluginCtx) {
   const text = modeInjectionText(mode, role)
   if (!text) throw new Error(`work mode text is missing for ${mode}`)
+  pluginCtx = ctx ?? pluginCtx
   registerModeSection(agent, text)
   workModeBySession.set(agent.id, { mode, group: group ?? null })
   return { mode, group: group ?? null, source: 'explicit' }
@@ -325,7 +336,8 @@ export function applyWorkMode(agent, mode, group, role) {
 function readBoard() {
   try {
     return JSON.parse(readFileSync(BOARD_PATH, 'utf8').replace(/^\uFEFF/, ''))
-  } catch {
+  } catch (error) {
+    recordError('board-read', BOARD_PATH, error?.message ?? error)
     return undefined
   }
 }
@@ -334,36 +346,75 @@ function message(text) {
   return { id: randomUUID(), role: 'user', content: [{ type: 'text', text }], source: { kind: 'blacksailflow' } }
 }
 
-function classify(ctx, agent) {
+export function classify(ctx, agent) {
+  if (!agent) return 'hand'
+  // DSH 0.2.x: the root Session leads its descendant tree. `subagents.rootOf()`
+  // is not usable inside agent/created (no active runtime owner yet), so the
+  // stable signal is the Session header: the root's own id is a captain, a child
+  // whose parent IS the root is a mate, and anything below that is a hand.
   try {
-    const membership = ctx.get('agentTeams')?.tryMembership?.(agent)
-    if (membership?.role === 'lead') return 'captain'
-    if (membership?.role === 'teammate') return 'mate'
-  } catch {
-    // 服务缺失时按根判定。
+    const roots = getService(ctx, 'agents')?.roots?.() ?? []
+    const rootIds = new Set(roots.map((root) => root.id))
+    if (rootIds.has(agent.id)) return 'captain'
+    const parentId = agent.session?.header?.parentSession
+    if (parentId && rootIds.has(parentId)) return 'mate'
+    // parent 不是 root 时不急着判 hand：Session id 可能带/不带前缀，交给
+    // 下面的 rootOf/namesOf 复判，避免把 mate 误判成 hand。
+  } catch (error) {
+    recordError('classify', 'agents.roots', error?.message ?? error)
   }
   try {
-    const roots = ctx.get('agents')?.roots?.() ?? []
+    const subagents = getService(ctx, 'subagents')
+    if (subagents && typeof subagents.rootOf === 'function') {
+      const root = subagents.rootOf(agent)
+      if (!root || root.id === agent.id) return 'captain'
+      const name = subagents.namesOf?.(agent)?.self
+      if (typeof name === 'string' && name !== '') {
+        if (name.includes('/')) return 'hand'
+        return name.startsWith('session-') ? 'hand' : 'mate'
+      }
+      return 'mate'
+    }
+  } catch (error) {
+    recordError('classify', 'subagents', error?.message ?? error)
+  }
+  try {
+    const membership = getService(ctx, 'agentTeams')?.tryMembership?.(agent)
+    if (membership?.role === 'lead') return 'captain'
+    if (membership?.role === 'teammate') return 'mate'
+  } catch (error) {
+    recordError('classify', 'agentTeams', error?.message ?? error)
+  }
+  try {
+    const roots = getService(ctx, 'agents')?.roots?.() ?? []
     if (roots.includes(agent)) return 'captain'
-  } catch {
-    // 忽略。
+  } catch (error) {
+    recordError('classify', 'agents.roots.identity', error?.message ?? error)
   }
   return 'hand'
 }
 
-/** 本会话的 teammate 名；取不到（非 teammate / 服务缺失）返回 undefined。 */
+/** 本会话成员名（mate/hand 的名字路径；captain 返回 undefined）。 */
 function teammateName(ctx, agent) {
   try {
-    const membership = ctx.get('agentTeams')?.tryMembership?.(agent)
+    const role = classify(ctx, agent)
+    if (role === 'captain') return undefined
+    const subagents = getService(ctx, 'subagents')
+    if (subagents && typeof subagents.namesOf === 'function') {
+      const name = subagents.namesOf(agent)?.self
+      if (typeof name === 'string' && name !== '') return name
+    }
+    const membership = getService(ctx, 'agentTeams')?.tryMembership?.(agent)
     return membership?.role === 'teammate' ? membership.name : undefined
-  } catch {
+  } catch (error) {
+    recordError('classify', 'teammate-name', error?.message ?? error)
     return undefined
   }
 }
 
-/** 该 send_message 调用是否发往 lead（真实工具 schema 是 { target, message }，lead 的 target 为 'lead'）。 */
+/** 该 send_message 调用是否发往 lead（实机三种形态：{target:'lead'}、子代理通道 {agent_id:<lead 会话 id>}、按名字 {agent:'<mate 名>'}）。 */
 function sendMessageToLead(exec) {
-  return String(exec?.arguments?.target ?? '') === 'lead'
+  return sendMessageIsUplink(exec)
 }
 
 /** 任务是否归本会话：owner 等于会话 id、本会话 membership 名，或 hand:<会话 id 前 8 位>。 */
@@ -462,16 +513,14 @@ function turnCheckText(ctx, role, agent, sentToLead) {
 }
 
 export function installRoleHooks(ctx, config = {}) {
+  pluginCtx = ctx
   const identityEnabled = config.identity !== false
   const turnCheckEnabled = config.turnCheck !== false
   const guardEnabled = config.guard !== false
   const skillLayersEnabled = config.skillLayers !== false
-  const roleOf = new WeakMap()
   const steered = new Map()
   /** 本会话已通过 skill 工具加载过的技能名（agent.id → Set）；压缩重锚与回合提示读它。 */
   const loadedSkills = new Map()
-  /** bsf:skill-anchor section 的 disposer（每个 agent 一个）。 */
-  const skillAnchorDisposers = new WeakMap()
   /** 本回合内已向 lead 发过 send_message 的 agent；每次 turn-stopping 消费并清空。 */
   const uplinkSent = new Set()
   /** C2 交回格式提醒计数（agent.id → 次数），同一 hand 最多拦 2 次。 */
@@ -479,44 +528,41 @@ export function installRoleHooks(ctx, config = {}) {
 
   /** 把已加载技能写进每步重发的 bsf:skill-anchor 系统段；空则摘掉该段。 */
   function refreshSkillAnchor(agent) {
-    if (!agent?.ctx?.systemPrompt?.section) return
-    try {
-      const previous = skillAnchorDisposers.get(agent)
-      if (typeof previous === 'function') previous()
-      skillAnchorDisposers.delete(agent)
-      const text = skillAnchorText(loadedSkills.get(agent?.id) ?? new Set())
-      if (!text) return
-      const section = { name: 'bsf:skill-anchor', order: 675, text }
-      skillAnchorDisposers.set(agent, agent.ctx.systemPrompt.section(section))
-      recordSections(agent.id, [section])
-    } catch {
-      // 注册失败退回一次性目录，不影响本次工具调用。
+    if (!agent?.ctx) return
+    const text = skillAnchorText(loadedSkills.get(agent?.id) ?? new Set())
+    if (!text) {
+      removeSection(ctx, agent, 'bsf:skill-anchor')
+      return
     }
+    const section = { name: 'bsf:skill-anchor', order: 675, text }
+    if (!registerSection(ctx, agent, section)) installPreStepFallback(ctx, agent?.id ?? 'unknown', text)
   }
 
   // 技能目录按层裁剪：dsh-tool-skill 在每个 step 的 agent/pre-step 里现算目录消息；
   // prepend 让我们位于其外层，await next() 后改最终消息。只改文本、不动 source.entries。
-  ctx.effect(() =>
-    ctx.on(
-      'agent/pre-step',
-      async ({ agent, messages }, next) => {
-        const decision = await next()
-        if (!skillLayersEnabled || decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
-        if (!agent) return decision
-        const role = roleOf.get(agent) ?? classify(ctx, agent)
-        const { mode, source } = workModeState(agent, role)
-        if (source !== 'explicit') return decision
-        const filtered = filterSkillMessages(decision.messages, HIDDEN_SKILLS[MODE_ROLE[mode]] ?? [])
-        return filtered === undefined ? decision : { ...decision, messages: filtered }
-      },
-      { prepend: true },
-    ),
+  onEvent(
+    ctx,
+    'agent/pre-step',
+    async ({ agent, messages }, next) => {
+      const decision = await next()
+      if (!skillLayersEnabled || decision?.kind !== 'enter' || !Array.isArray(decision.messages)) return decision
+      if (!agent) return decision
+      const role = classify(ctx, agent)
+      // LA-017：默认档也按角色裁技能目录；原来只在 explicit 时裁，hand 默认档仍看到 6 个管理技能。
+      const { mode, source } = workModeState(agent, role)
+      const filterRole = source === 'explicit' ? (MODE_ROLE[mode] ?? role) : role
+      const filtered = filterSkillMessages(decision.messages, HIDDEN_SKILLS[filterRole] ?? [])
+      return filtered === undefined ? decision : { ...decision, messages: filtered }
+    },
+    { prepend: true },
   )
 
-  ctx.effect(() =>
-    ctx.on('agent/created', ({ agent }) => {
+  onEvent(ctx, 'agent/created', ({ agent }) => {
+    // agent/created 时 subagent runtime owner 尚未就绪，classify 只能退回 hand；
+    // 延迟到 runtime 就绪后再判档与注入，否则 mate 会拿到 hand 档与 hand 权限面
+    // （test-mate-72e 实测：探针判 mate、权限层判 hand 的根因）。
+    setTimeout(() => {
       const role = classify(ctx, agent)
-      roleOf.set(agent, role)
       // 真隐藏需要 provider 在插件 apply 期注册进目标 scope；agent/created 时动态注册会破坏该 agent，
       // 故默认关闭，只保留按角色路由指引。开启仅用于实验：config.skillFilter = true。
       if (config.skillFilter === true) installSkillFilter(ctx, agent, role)
@@ -524,136 +570,147 @@ export function installRoleHooks(ctx, config = {}) {
       const text = initialInjectionText(ctx, agent)
       if (!text) return
       registerModeSection(agent, text)
-    }),
-  )
+    }, 800)
+  })
 
-  ctx.effect(() =>
-    ctx.on('agent/turn-stopping', ({ agent }) => {
-      if (!turnCheckEnabled) return
-      const role = roleOf.get(agent) ?? classify(ctx, agent)
-      const sentToLead = uplinkSent.has(agent)
-      uplinkSent.delete(agent)
-      const text = turnCheckWithMateDispatch(() => turnCheckText(ctx, role, agent, sentToLead), role, agent)
-      if (!text) return
-      const key = agent?.id ?? 'unknown'
-      const now = Date.now()
-      const previous = steered.get(key) ?? { count: 0, at: 0 }
-      if (previous.count >= 3 || now - previous.at < 600000) return
-      steered.set(key, { count: previous.count + 1, at: now })
-      try {
-        agent.steer(message(text))
-      } catch {
-        // 拦回失败就当没拦。
+  onEvent(ctx, 'agent/turn-stopping', ({ agent, turn }) => {
+    if (!turnCheckEnabled) return
+    const role = classify(ctx, agent)
+    const sentToLead = uplinkSent.has(agent) // 本回合是否发过 send_message（hand 交回提醒也读它，消费前读）
+    uplinkSent.delete(agent)
+    // hand 结束回合没给父 send_message 时，插件代它投递回执（结构保证，不靠模型自觉）；
+    // 与下面的 steer 文案相互独立，不进频控。turn 取自事件负载，用于无任务 hand 的回合去重。
+    if (role === 'hand') handAutoReturn(ctx, agent, sentToLead, turn)
+    // 回避提醒按「本回合自己动手次数」判断，必须在 turnCheckWithMateDispatch 清零 self 前读。
+    const selfThisTurn = turnCounts.get(agent?.id ?? 'unknown')?.self ?? 0
+    const baseText = turnCheckWithMateDispatch(() => turnCheckText(ctx, role, agent, sentToLead), role, agent)
+    const evade = evadeReminder(agent, selfThisTurn)
+    const key = agent?.id ?? 'unknown'
+    const now = Date.now()
+    const previous = steered.get(key) ?? { count: 0, at: 0 }
+    const throttled = previous.count >= 3 || now - previous.at < 600000
+    // 原有文案仍走 3 次/10 分钟频控；回避提醒与 hand 交回提醒每会话 1 次、不被该频控吞掉，三者合并成一条 steer。
+    const text = [throttled ? '' : baseText, evade, handReturnReminder(role, agent, sentToLead)].filter(Boolean).join('\n\n')
+    if (!text) return
+    if (!throttled && baseText) steered.set(key, { count: previous.count + 1, at: now })
+    try {
+      agent.steer(message(text))
+    } catch (error) {
+      recordError('steer', key, error?.message ?? error)
+    }
+  })
+
+  onEvent(ctx, 'tools/pre-execute', async (exec, next) => {
+    if (exec.agent) countToolCall(exec)
+    const role = exec.agent ? classify(ctx, exec.agent) : undefined
+    // 上行标记：hand 认「父 mate」全部形态（{target:'lead'|'<mate 名>'}、{agent_id/target_id}、
+    // {agent:'<mate 名>'} 剔除自己）；mate 只认发往 lead（{target:'<别的队员>'} 不算上报）。
+    const marked =
+      Boolean(exec.agent) &&
+      String(exec.name ?? '') === 'send_message' &&
+      (sendMessageToLead(exec) || (role === 'hand' && sendMessageToParent(exec)))
+    if (marked) uplinkSent.add(exec.agent)
+    // 上两行：本回合工具计数（subagent/subagent_fork 记派 hand，write/edit/pwsh 等记自己动手）+ 上行标记。
+    // 记录本会话加载过的技能：正文是一次性消息，压缩后会丢，靠 bsf:skill-anchor 每步重发名字与口径。
+    if (exec.agent && String(exec.name ?? '') === 'skill') {
+      const skillName = String((exec.arguments ?? exec.args)?.name ?? '').trim()
+      if (skillName) {
+        const loaded = loadedSkills.get(exec.agent.id) ?? new Set()
+        loaded.add(skillName)
+        loadedSkills.set(exec.agent.id, loaded)
+        refreshSkillAnchor(exec.agent)
+        // 探针：确认 skill 分支真的在实机跑到，以及 agent.ctx 是否可注册 section。
+        try {
+          mkdirSync(HOOK_STATE_DIR, { recursive: true })
+          appendFileSync(
+            join(HOOK_STATE_DIR, 'skill-anchor-probe.jsonl'),
+            `${JSON.stringify({
+              at: new Date().toISOString(),
+              sessionId: exec.agent?.id ?? null,
+              skill: skillName,
+              hasCtx: Boolean(exec.agent?.ctx?.systemPrompt?.section),
+            })}\n`,
+            'utf8',
+          )
+        } catch (error) {
+          recordError('skill-anchor-probe', exec.agent?.id ?? 'unknown', error?.message ?? error)
+        }
       }
-    }),
-  )
-
-  ctx.effect(() =>
-    ctx.on('tools/pre-execute', async (exec, next) => {
-      if (exec.agent) countToolCall(exec)
-      if (exec.agent && String(exec.name ?? '') === 'send_message' && sendMessageToLead(exec)) uplinkSent.add(exec.agent)
-      // 上两行：本回合工具计数（subagent/subagent_fork 记派 hand，write/edit/pwsh 等记自己动手）+ 上行标记。
-      // 记录本会话加载过的技能：正文是一次性消息，压缩后会丢，靠 bsf:skill-anchor 每步重发名字与口径。
-      if (exec.agent && String(exec.name ?? '') === 'skill') {
-        const skillName = String((exec.arguments ?? exec.args)?.name ?? '').trim()
-        if (skillName) {
-          const loaded = loadedSkills.get(exec.agent.id) ?? new Set()
-          loaded.add(skillName)
-          loadedSkills.set(exec.agent.id, loaded)
-          refreshSkillAnchor(exec.agent)
-          // 探针：确认 skill 分支真的在实机跑到，以及 agent.ctx 是否可注册 section。
-          try {
-            mkdirSync(HOOK_STATE_DIR, { recursive: true })
-            appendFileSync(
-              join(HOOK_STATE_DIR, 'skill-anchor-probe.jsonl'),
-              `${JSON.stringify({
-                at: new Date().toISOString(),
-                sessionId: exec.agent?.id ?? null,
-                skill: skillName,
-                hasCtx: Boolean(exec.agent?.ctx?.systemPrompt?.section),
-              })}\n`,
-              'utf8',
-            )
-          } catch {
-            // 探针失败不影响主流程。
+    }
+    if (!guardEnabled) return next()
+    const name = String(exec.name ?? '')
+    const args = exec.arguments ?? exec.args
+    if (role !== 'hand') return role === 'mate' ? matePreExecute(name, args, next) : next()
+    // C2（2026-11-19）：交回结构校验。hand 给 lead 的消息缺「结论/证据/未解决项」时先拒，
+    // 最多提醒 2 次后放行，避免 model 反复重发把回合卡死。
+    // 实机参数有两种形态：`{target:'lead'}`（agent-team 工具）与 `{agent_id:'<lead 会话 id>'}`（子代理通道），都要认。
+    const target = String(args?.target ?? '')
+    const reachedLead = target === 'lead' || target === '主代理' || (target === '' && Boolean(args?.agent_id || args?.target_id))
+    if (name === 'send_message' && reachedLead) {
+      const handedBack = String(args?.message ?? '')
+      const complete =
+        handedBack.includes('结论') &&
+        handedBack.includes('未解决项') &&
+        (/exit|退出码|exitCode/i.test(handedBack) || /node\s|pwsh|PowerShell/i.test(handedBack))
+      if (!complete) {
+        const key = exec.agent?.id ?? 'unknown'
+        const reminded = handReminders.get(key) ?? 0
+        if (reminded < 2) {
+          handReminders.set(key, reminded + 1)
+          return {
+            kind: 'deny',
+            reason: '交回格式不全：必须带「结论」「证据（命令 + 退出码 + 产物路径）」「未解决项」三样再发；缺哪样补哪样。',
           }
         }
       }
-      const role = exec.agent ? (roleOf.get(exec.agent) ?? classify(ctx, exec.agent)) : undefined
-      if (!guardEnabled) return next()
-      const name = String(exec.name ?? '')
-      const args = exec.arguments ?? exec.args
-      if (role !== 'hand') return role === 'mate' ? matePreExecute(name, args, next) : next()
-      // C2（2026-11-19）：交回结构校验。hand 给 lead 的消息缺「结论/证据/未解决项」时先拒，
-      // 最多提醒 2 次后放行，避免 model 反复重发把回合卡死。
-      // 实机参数有两种形态：`{target:'lead'}`（agent-team 工具）与 `{agent_id:'<lead 会话 id>'}`（子代理通道），都要认。
-      const target = String(args?.target ?? '')
-      const reachedLead = target === 'lead' || target === '主代理' || (target === '' && Boolean(args?.agent_id || args?.target_id))
-      if (name === 'send_message' && reachedLead) {
-        const handedBack = String(args?.message ?? '')
-        const complete =
-          handedBack.includes('结论') &&
-          handedBack.includes('未解决项') &&
-          (/exit|退出码|exitCode/i.test(handedBack) || /node\s|pwsh|PowerShell/i.test(handedBack))
-        if (!complete) {
-          const key = exec.agent?.id ?? 'unknown'
-          const reminded = handReminders.get(key) ?? 0
-          if (reminded < 2) {
-            handReminders.set(key, reminded + 1)
-            return {
-              kind: 'deny',
-              reason: '交回格式不全：必须带「结论」「证据（命令 + 退出码 + 产物路径）」「未解决项」三样再发；缺哪样补哪样。',
-            }
-          }
-        }
-      }
-      const denial = name.startsWith('bf_') ? handToolDenial(name, args) : undefined
-      if (denial) return { kind: 'deny', reason: denial }
-      if (name.startsWith('bf_')) return next()
-      if (!boardWriteTarget(name, args)) return next()
-      return {
-        kind: 'deny',
-        reason:
-          '任务表读写都走 bf_*（列 bf_manifest_list；改 bf_manifest_update 的 status/evidence；归档与 acceptance 归 mate）。',
-      }
-    }),
-  )
+    }
+    const denial = name.startsWith('bf_') ? handToolDenial(name, args) : undefined
+    if (denial) return { kind: 'deny', reason: denial }
+    if (name.startsWith('bf_')) return next()
+    if (!boardWriteTarget(name, args)) return next()
+    return {
+      kind: 'deny',
+      reason:
+        '任务表读写都走 bf_*（列 bf_manifest_list；改 bf_manifest_update 的 status/evidence；归档与 acceptance 归 mate）。',
+    }
+  })
 }
 
 /** 探针：把分类事实写入 role-probe.jsonl，用于复核角色判定。 */
 export function installRoleProbe(ctx) {
-  ctx.effect(() =>
-    ctx.on('agent/created', ({ agent, source }) => {
+  onEvent(ctx, 'agent/created', ({ agent, source }) => {
+    // agent/created fires before the subagent runtime owner exists, so
+    // classify() there has no root and always fell back to hand. Re-run once
+    // the runtime has settled; only the probe is delayed, not role decisions.
+    setTimeout(() => {
       const facts = { at: new Date().toISOString(), source, sessionId: agent?.id ?? null }
       try {
-        const membership = ctx.get('agentTeams')?.tryMembership?.(agent)
-        facts.team = membership ? { role: membership.role, name: membership.name } : null
+        const role = classify(ctx, agent)
+        const subagents = getService(ctx, 'subagents')
+        const name = subagents?.namesOf?.(agent)?.self
+        facts.team = role === 'captain' ? null : { role, name: name ?? null }
       } catch (error) {
         facts.teamError = String(error?.message ?? error)
+        recordError('role-probe', 'team', error?.message ?? error)
       }
       try {
-        const roots = ctx.get('agents')?.roots?.() ?? []
+        const roots = getService(ctx, 'agents')?.roots?.() ?? []
         facts.isRoot = roots.includes(agent)
-      } catch {
-        // 忽略。
+      } catch (error) {
+        recordError('role-probe', 'is-root', error?.message ?? error)
       }
       facts.role = classify(ctx, agent)
-      try {
-        agent.inject(message(`[role-probe] 你的角色判定为 ${facts.role}`))
-      } catch {
-        // 忽略。
-      }
       try {
         appendFileSync(
           ROLE_PROBE_PATH,
           JSON.stringify(facts) + '\n',
           'utf8',
         )
-      } catch {
-        // 忽略。
+      } catch (error) {
+        recordError('role-probe', ROLE_PROBE_PATH, error?.message ?? error)
       }
-    }),
-  )
+      }, 800)
+  })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -718,8 +775,260 @@ function mateHandReminder(times) {
 function turnCheckWithMateDispatch(baseText, role, agent) {
   const id = agent?.id ?? 'unknown'
   const counts = turnCounts.get(id) ?? { hand: 0, self: 0 }
-  turnCounts.delete(id)
+  // 只清「自己动手」计数；派 hand 计数保留到本任务结束。等待子代理时 DSH 也会
+  // 触发 turn-stopping，原实现无条件清零会把已派记录抹掉、收尾回合误报
+  // （test-mate-72c 实测），这里改为任务级累计。
+  const selfThisTurn = counts.self
+  counts.self = 0
+  turnCounts.set(id, counts)
   const text = baseText()
-  const reminder = role === 'mate' && counts.hand === 0 && counts.self > 0 ? mateHandReminder(counts.self) : ''
+  const reminder = role === 'mate' && counts.hand === 0 && selfThisTurn > 0 ? mateHandReminder(selfThisTurn) : ''
   return [text, reminder].filter(Boolean).join('\n\n')
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 回避防线（任务 t-mxao5zwo-en）：回避词 + 本回合尝试不足 → 回合结束追加一条提醒。
+// 只 steer 不拦截；每会话 1 次；提示文本与 index.js blocked 校验、resident-rules 同一口径。
+// 新代码固定追加在文件尾，上面的行号必须保持不动。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 回避词：命中即视为「遇到问题先声明做不了」。 */
+const EVADE_WORDS = ['没有现成工具', '无法完成', '归上游', '不是本项目可改', '做不了', '建议你自己']
+
+/** 回避提醒正文：与 bf_manifest_update 的 blocked 校验同一组四条路径。 */
+const EVADE_REMINDER =
+  '先去试四条路径（本地源码补丁 / 插件绕行 / 协议兼容 / 替代实现）再决定是否记阻塞；每试一条给命令与退出码'
+
+/** 每会话只提醒 1 次（agent.id → 已提醒标记）。 */
+const evadeReminded = new Set()
+
+/** 本回合最后一条 assistant 文本（与 fold-titles.mjs 同法：从后往前找 assistant/message，拼 text 块）。 */
+function lastAssistantText(agent) {
+  const events = agent?.session?.snapshotEvents?.() ?? []
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'assistant/message') continue
+    const content = event?.data?.message?.content
+    if (!Array.isArray(content)) return ''
+    return content
+      .filter((block) => block?.type === 'text')
+      .map((block) => block?.text ?? '')
+      .join('\n')
+      .trim()
+  }
+  return ''
+}
+
+/**
+ * 回避提醒判断：最后一条 assistant 文本命中回避词、本回合自己动手 <3 次、本会话未提醒过 → 提醒文本；
+ * 否则返回 ''。每会话 1 次，命中即记标记（同一 agent 第二次 turn-stopping 不再追加）。
+ */
+function evadeReminder(agent, selfThisTurn) {
+  const key = agent?.id ?? 'unknown'
+  if (evadeReminded.has(key)) return ''
+  if (selfThisTurn >= 3) return ''
+  const text = lastAssistantText(agent)
+  if (!text || !EVADE_WORDS.some((word) => text.includes(word))) return ''
+  evadeReminded.add(key)
+  return EVADE_REMINDER
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// hand 交回提醒（任务 t-mxasnogz-f6）：本回合名下有 running 任务却没发 send_message
+// → 回合结束追加一条提醒。只提醒不拦截；每会话 1 次；与既有提醒合并成同一条 steer。
+// 结算通知在父已释放时会被静默丢弃（dsh-subagent/lib/index.js:2182-2196），send_message 才能唤醒 mate。
+// 新代码固定追加在文件尾，上面的行号必须保持不动。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** hand 交回提醒正文。 */
+const HAND_RETURN_REMINDER =
+  '交回必须 send_message 给派你的 mate；只结束回合等于让 mate 收不到（结算通知在父已释放时会被丢弃）'
+
+/** 每会话只提醒 1 次（agent.id → 已提醒标记）。 */
+const handReturnReminded = new Set()
+
+/** 只认 owner 严格等于 hand:<本会话 id 前 8 位>；owner===会话 id 是另一种写法，不归本提醒管。 */
+function ownsAsHandPrefix(task, sessionId) {
+  const owner = String(task?.owner ?? '').trim()
+  if (!owner || !sessionId) return false
+  const prefix = sessionId.slice(0, 8)
+  return prefix.length > 0 && owner === `hand:${prefix}`
+}
+
+/**
+ * hand 交回提醒判断：role 是 hand、本回合没发过 send_message、名下（owner=hand:<前 8 位>）
+ * 存在 running 任务、本会话未提醒过 → 提醒文本；否则返回 ''。命中即记标记。
+ */
+function handReturnReminder(role, agent, sentThisTurn) {
+  if (role !== 'hand') return ''
+  if (sentThisTurn) return ''
+  const sessionId = typeof agent?.id === 'string' ? agent.id : ''
+  if (!sessionId) return ''
+  if (handReturnReminded.has(sessionId)) return ''
+  const board = readBoard()
+  const tasks = Array.isArray(board?.tasks) ? board.tasks : []
+  if (!tasks.some((task) => task?.status === 'running' && ownsAsHandPrefix(task, sessionId))) return ''
+  handReturnReminded.add(sessionId)
+  return HAND_RETURN_REMINDER
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// sendMessageToLead 的实现（任务 t-mxatihwl-fb：补第三种实机形态 {agent:'<mate 名>'}）。
+// 按文件尾约定追加，上方行号保持不动（HOOKS.md 引用 roles.mjs:407 / :848）。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * send_message 是否发往 lead。实机三种形态：
+ * 1. {target:'lead'}；
+ * 2. {target 为空, agent_id:<lead 会话 id>} 或 {target 为空, target_id:...}；
+ * 3. {agent:'<mate 名>'}：agent 为非空字符串（trim 后），且不等于自己
+ *    （不是 exec.agent.id，也不是 exec.agent.session.header.name）。
+ */
+function sendMessageIsUplink(exec) {
+  const args = exec?.arguments ?? {}
+  const target = String(args.target ?? '')
+  if (target === 'lead') return true
+  if (target === '' && Boolean(args.agent_id || args.target_id)) return true
+  const agent = typeof args.agent === 'string' ? args.agent.trim() : ''
+  if (!agent) return false
+  const self = exec?.agent
+  if (agent === String(self?.id ?? '')) return false
+  const ownName = self?.session?.header?.name
+  if (typeof ownName === 'string' && ownName !== '' && agent === ownName.trim()) return false
+  return true
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// handAutoReturn（任务 t-mxatnyqj-fc / t-mxav1hwk-fn）：hand 结束回合并未 send_message 给父时，
+// 插件代它向父 mate followup 一条回执（起新回合唤醒 mate）。结构保证，不靠模型自觉；
+// 每 hand 每任务 / 每回合只代发一次。新代码固定追加在文件尾，上面的行号必须保持不动。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * 已代发记录：
+ *   - 本 hand 名下有 running 任务 → `${hand 会话 id}|${任务 id}`（同一任务只代发一次）；
+ *   - 没有任务 → `${hand 会话 id}|${回合 key}`（同一回合只代发一次）。
+ * 无任务分支是 t-mxav1hwk-fn 的 live 缺陷修复：探针 hand（以及实机临时 hand）不建任务表任务，
+ * 旧实现先按 running 任务过滤、running.length===0 直接 return，整条代发被跳过。
+ */
+const autoReturnSent = new Set()
+
+/**
+ * 本回合的回合 key，取「最后 turn 号」，按可靠性顺序试：
+ *   1. turn-stopping 事件负载里的 turn：dsh-agent/src/runtime-types.ts:419 声明
+ *      payload { agent, turn, signal }，dsh-agent-loop/src/agent.ts:403 在 turn/start（:343）
+ *      之后、turn/end（:429）之前派发，所以它就是当前回合号；
+ *   2. 会话对象上的 turn 字段（header.turn / session.turn / session.currentTurn）：
+ *      实机 Session 没有这些 getter（dsh-session/src/types.ts:97-138 的 SessionHeader 无 turn），
+ *      留着兼容旧版本与其他调用方；
+ *   3. snapshotEvents() 里最后一个带数字 turn 的事件：turn/start、turn/end、
+ *      assistant/message 的 data.turn（dsh-session/src/types.ts:296/305/352）；
+ *   4. 退到 turn/start / turn/end 的 seq；
+ *   5. 全取不到才用 Date.now()。fallback 条件：会话对象上没有 turn 字段，且事件里既没有
+ *      数字 turn 也没有 turn/start、turn/end（异常/早期失败回合）。此时无法区分两个回合：
+ *      同一毫秒内两次 turn-stopping 视为同回合（只代发一次），跨毫秒会各发一次。
+ */
+function lastTurnKey(agent, turn) {
+  if (typeof turn === 'number' && Number.isFinite(turn)) return `turn:${turn}`
+  for (const value of [agent?.session?.header?.turn, agent?.session?.turn, agent?.session?.currentTurn]) {
+    if (typeof value === 'number' && Number.isFinite(value)) return `turn:${value}`
+  }
+  const events = agent?.session?.snapshotEvents?.() ?? []
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const value = events[index]?.data?.turn ?? events[index]?.turn
+    if (typeof value === 'number' && Number.isFinite(value)) return `turn:${value}`
+  }
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type !== 'turn/start' && event?.type !== 'turn/end') continue
+    if (typeof event?.seq === 'number' && Number.isFinite(event.seq)) return `seq:${event.seq}`
+  }
+  return `at:${Date.now()}`
+}
+
+/**
+ * send_message 是否发给父 mate（hand 只有一个上级）。认这些形态：
+ * target 非空（'lead' 或 mate 名）、agent_id / target_id 非空、agent 非空且非自己。
+ */
+function sendMessageToParent(exec) {
+  const args = exec?.arguments ?? exec?.args ?? {}
+  if (String(args?.target ?? '').trim() !== '') return true
+  return sendMessageIsUplink(exec)
+}
+
+/**
+ * hand 回合结束的代发回执：本回合没发过给父的 send_message、能取到最后一条 assistant 文本、
+ * 父会话存在且 followup 可用 → 父 followup 一条回执。不要求本 hand 名下有 running 任务：
+ * 探针 hand 与实机临时 hand 都不建任务，旧前置会把整条代发跳过。
+ * 取不到文本 / 父不存在都记 errors（不静默）；同一 hand 同一任务 / 同一回合只发一次。
+ */
+function handAutoReturn(ctx, agent, sentToParent, turn) {
+  if (sentToParent) return
+  const sessionId = typeof agent?.id === 'string' ? agent.id : ''
+  if (!sessionId) return
+  const board = readBoard()
+  const tasks = Array.isArray(board?.tasks) ? board.tasks : []
+  const running = tasks.filter((task) => task?.status === 'running' && ownsAsHandPrefix(task, sessionId))
+  const key = running.length > 0 ? `${sessionId}|${running[0].id}` : `${sessionId}|${lastTurnKey(agent, turn)}`
+  if (autoReturnSent.has(key)) return
+  const parentId = agent?.session?.header?.parentSession?.id ?? agent?.session?.header?.parentSession
+  const summary = lastAssistantText(agent)
+  if (!summary) {
+    recordError('hand-auto-return', String(parentId ?? sessionId), '最后一条 assistant 文本为空，无内容可回执')
+    return
+  }
+  const parent = getService(ctx, 'agents')?.get?.(parentId)
+  if (!parent || typeof parent.followup !== 'function') {
+    recordError('hand-auto-return', String(parentId), '父会话不存在或 followup 不可用')
+    return
+  }
+  autoReturnSent.add(key)
+  const receipt = {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text: `【自动回执·hand 未 send_message 给父】${summary}` }],
+    source: { kind: 'blacksailflow' },
+  }
+  try {
+    parent.followup(receipt)
+  } catch (error) {
+    recordError('hand-auto-return', String(parentId), `followup 调用失败：${error?.message ?? error}`)
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ORDERS 注入（任务 t-mxatnyqj-fc，bsf:orders@655）：用户现行指令每轮可见。
+// 唯一来源 <REPO_DIR>/docs/ORDERS.md 的「## 现行清单」表格；captain 维护正文。
+// 进程内缓存一次：文件变化需重启宿主才生效（section 只在 apply 期注册一次）。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 指令台账路径：仓库 docs/ORDERS.md（REPO_DIR 来自 paths.mjs）。 */
+const ORDERS_FILE = `${REPO_DIR}/docs/ORDERS.md`
+/** 缺失/空时的降级文本：让「没有台账」本身每轮可见，不静默。 */
+const ORDERS_FALLBACK = '无现行指令台账'
+let ordersCache
+
+/**
+ * ORDERS.md「## 现行清单」到下一个 `## ` 标题之间的表格行（保留表头与 O-N 行，去首尾空行）。
+ * 文件不存在或抽取为空 → recordError('orders', 路径, 'ORDERS.md 缺失或空') 并返回降级文本。
+ */
+export function ordersText() {
+  if (ordersCache !== undefined) return ordersCache
+  try {
+    const lines = readFileSync(ORDERS_FILE, 'utf8').split(/\r?\n/)
+    const start = lines.findIndex((line) => line.startsWith('## 现行清单'))
+    if (start < 0) throw new Error('缺「## 现行清单」标题')
+    const end = lines.findIndex((line, index) => index > start && line.startsWith('## '))
+    const table = lines
+      .slice(start + 1, end < 0 ? lines.length : end)
+      .filter((line) => line.trim().startsWith('|'))
+      .join('\n')
+      .trim()
+    if (!table) throw new Error('现行清单表格为空')
+    ordersCache = table
+  } catch (error) {
+    recordError('orders', ORDERS_FILE, 'ORDERS.md 缺失或空')
+    ordersCache = ORDERS_FALLBACK
+  }
+  return ordersCache
 }

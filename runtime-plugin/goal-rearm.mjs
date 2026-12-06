@@ -9,24 +9,25 @@
  * 规则：只恢复 active + disarmed + roundsStarted < maxGoalRounds 的 goal，用 goals.resume 重新 arm，
  * round driver 随后自己起轮。paused / blocked / complete 一律不动：那些 phase 是明确的停止决定
  * （用户 pause、轮数耗尽 block、完成 complete），不能替用户拉起；不是「每个 session start 无脑 rearm」。
+ * DSH seam（agent/status、goals 服务）走 dsh-adapter.mjs。
  */
+import { getService, onEvent, recordError } from './dsh-adapter.mjs'
+
 export function installGoalRearm(ctx, config = {}) {
   const tried = new Set()
-  ctx.effect(() =>
-    ctx.on('agent/status', ({ agent }) => {
-      try {
-        const goals = ctx.get('goals')
-        if (!goals?.get || !goals?.resume) return
-        const goal = goals.get(agent)
-        if (!goal || goal.phase !== 'active' || goal.activation !== 'disarmed') return
-        if (Number(goal.roundsStarted) >= Number(goal.maxGoalRounds)) return
-        const key = `${goal.id}:${goal.revision}`
-        if (tried.has(key)) return
-        tried.add(key)
-        goals.resume(agent, { id: goal.id, revision: goal.revision })
-      } catch (error) {
-        console.error('[blacksailflow] goal-rearm failed:', error)
-      }
-    }),
-  )
+  onEvent(ctx, 'agent/status', ({ agent }) => {
+    try {
+      const goals = getService(ctx, 'goals')
+      if (!goals?.get || !goals?.resume) return
+      const goal = goals.get(agent)
+      if (!goal || goal.phase !== 'active' || goal.activation !== 'disarmed') return
+      if (Number(goal.roundsStarted) >= Number(goal.maxGoalRounds)) return
+      const key = `${goal.id}:${goal.revision}`
+      if (tried.has(key)) return
+      tried.add(key)
+      goals.resume(agent, { id: goal.id, revision: goal.revision })
+    } catch (error) {
+      recordError('goal-rearm', agent?.id ?? 'unknown', error?.message ?? error)
+    }
+  })
 }

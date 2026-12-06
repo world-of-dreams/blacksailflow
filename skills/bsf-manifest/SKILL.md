@@ -30,8 +30,8 @@ hand 接任务后自己调查、实现、自测、交回；由同一个 hand 从
 ## 任务进任务表，派给 hand
 
 - 每件事写进任务表：`bf_manifest_add`，acceptance 写可执行检查。
-- 派活用 `subagent`，一个任务一个 hand；交回的证据用 `bf_manifest_update` 记到对应任务。
-- hand 做自测；真实环境整链验证由 mate 用 bsf-livefire 跑，不交给 hand 当验收。
+- 派活用 `subagent`，一个任务一个 hand；hand 交回用 `send_message`，证据用 `bf_manifest_update` 记到对应任务。
+hand 做自测并走查；真实环境整链验证由 mate 复核证据，不交给 hand 当验收
 
 ## 什么时候会用到别的 skill
 

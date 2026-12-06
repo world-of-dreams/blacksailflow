@@ -13,10 +13,12 @@ import { promises as fs } from 'node:fs'
 import { dirname } from 'node:path'
 import { promisify } from 'node:util'
 
-import { installRoleHooks, installSystemSections } from './roles.mjs'
+import { getService, probeCapabilities, recordError, writeCapabilitySnapshot } from './dsh-adapter.mjs'
+import { installRoleHooks, installRoleProbe, installSystemSections } from './roles.mjs'
 import { installHookForms } from './hook-forms.mjs'
 import { installFoldTitles } from './fold-titles.mjs'
 import { installGoalRearm } from './goal-rearm.mjs'
+import { installPromptProbe } from './prompt-probe.mjs'
 import { BOARD_PATH, PROJECT_ROOT, SESSIONS_ROOT } from './paths.mjs'
 
 const execFileAsync = promisify(execFile)
@@ -24,7 +26,20 @@ const shellOf = () => (process.platform === 'win32' ? 'cmd.exe' : '/bin/sh')
 const shellArgsOf = (command) => (process.platform === 'win32' ? ['/c', command] : ['-c', command])
 
 export const name = 'blacksailflow-runtime'
-export const inject = ['tools', 'goals', 'systemPrompt']
+
+/**
+ * inject 声明（实测 Cordis 4.1.0，本机 app.asar）：
+ *   - 只支持数组 / name→intercept config 两种形态，没有 {required, optional} 标记
+ *     （@deepseek-ai/cordis/src/registry.ts:71-86）；inject 里每个名字都是硬依赖，
+ *     缺失时插件 fiber 停在 PENDING、apply 根本不执行（fiber.ts:617-628）。
+ *   - 模块级导出在 apply 之前求值，拿不到宿主探测结果，所以「按 probeCapabilities 计算」
+ *     在模块导出常量上做不到。
+ * 因此这里只列缺了插件就没有工作意义的两条关键服务；其余服务（goals / subagents /
+ * agents / agentTeams / sessionTitle / skills）全部走运行时 getService 探测，缺失时
+ * 返回 undefined、记 errors 并降级——不写进 inject，免得一个可选服务缺失就整插件不加载。
+ * 关键服务缺失时宿主会报「plugin did not activate」；apply 里仍会用探测结果复核并标记。
+ */
+export const inject = ['tools', 'systemPrompt']
 
 const GOAL_ACTIONS = ['get', 'set', 'resume', 'pause', 'complete', 'block', 'clear']
 const TASK_STATUS = ['ready', 'running', 'blocked', 'done', 'failed']
@@ -42,7 +57,9 @@ const createStore = (path) => {
   const read = async () => {
     try {
       return JSON.parse(await fs.readFile(path, 'utf8'))
-    } catch {
+    } catch (error) {
+      // 首次运行没有任务表（ENOENT）是正常态；其它读取/解析失败记 errors 后返回空板。
+      if (error?.code !== 'ENOENT') recordError('board-read', path, error?.message ?? error)
       return { rev: 0, tasks: [] }
     }
   }
@@ -81,7 +98,8 @@ const goalTool = (ctx) => ({
   async execute(args, exec) {
     const agent = exec.agent
     if (!agent) throw new Error('bf_goal requires an agent session')
-    const goals = ctx.goals
+    const goals = getService(ctx, 'goals')
+    if (!goals?.get) throw new Error('goals service unavailable')
     const current = goals.get(agent)
     const ref = () => {
       if (!current) throw new Error('no goal on this session; use action=set first')
@@ -141,61 +159,44 @@ const goalDispatchTool = (ctx) => ({
   output: resultShape(),
   async execute(args, exec) {
     const caller = exec.agent
-    const teams = ctx.get('agentTeams')
-    const membership = teams?.tryMembership?.(caller)
-    if (membership?.role !== 'lead') throw new Error('only the Team Lead can dispatch a goal')
-    const row = teams.listMembers(caller).find((member) => member.name === args.target)
+    // DSH 0.2.x removed the old Team membership objects: the root Session leads
+    // its descendant tree, and members are described by the standard subagent
+    // service (rootOf / listDescendants). Keep the same public contract here.
+    const subagents = getService(ctx, 'subagents')
+    if (!subagents || typeof subagents.rootOf !== 'function')
+      throw new Error('subagents service unavailable; cannot dispatch a goal')
+    const root = subagents.rootOf(caller)
+    if (!root || root.id !== caller.id) throw new Error('only the Team Lead can dispatch a goal')
+    const members = await subagents.listDescendants(caller.id, exec.signal)
+    const row = members.find((member) => member.path === args.target || member.name === args.target)
     if (!row) throw new Error(`unknown teammate: ${args.target}`)
 
-    const agents = ctx.get('agents')
-    let agent = agents.get(row.id)
-    if (!agent) {
-      let dispose
-      let timer
-      const revived = new Promise((resolve) => {
-        dispose = ctx.on('agent/created', ({ agent: created }) => {
-          if (created?.id === row.id) resolve(created)
-        })
-        timer = setTimeout(() => resolve(undefined), DISPATCH_WAKE_TIMEOUT_MS)
-      })
-      const text =
-        args.action === undefined || args.action === 'assign'
-          ? `Lead 给你派了 goal：${args.objective}。本回合不必额外动作，回合结束后按 goal 自动续轮。`
-          : `Lead 需要处理你的 goal（${args.action}）。本回合不必额外动作。`
-      try {
-        await teams.sendMessage(caller, {
-          target: args.target,
-          content: [{ type: 'text', text }],
-          signal: exec.signal,
-        })
-        agent = await revived
-      } finally {
-        clearTimeout(timer)
-        if (typeof dispose === 'function') dispose()
-      }
-      if (!agent) throw new Error(`teammate ${args.target} did not come back after wake`)
-    }
+    const agents = getService(ctx, 'agents')
+    const agent = agents.get(row.id)
+    if (!agent) throw new Error(`teammate ${args.target} is not loaded; start it with subagent first`)
 
+    const goals = getService(ctx, 'goals')
+    if (!goals?.get || !goals?.create || !goals?.complete) throw new Error('goals service unavailable')
     const action = args.action ?? 'assign'
-    if (action === 'status') return { ok: true, target: row.name, goal: ctx.goals.get(agent) ?? null }
+    if (action === 'status') return { ok: true, target: row.name, goal: goals.get(agent) ?? null }
     if (action === 'complete') {
-      const current = ctx.goals.get(agent)
+      const current = goals.get(agent)
       if (!current) throw new Error(`no goal on ${args.target}`)
       return {
         ok: true,
         target: row.name,
-        goal: ctx.goals.complete(agent, { id: current.id, revision: current.revision }),
+        goal: goals.complete(agent, { id: current.id, revision: current.revision }),
       }
     }
     if (action !== 'assign') throw new Error(`unknown action: ${String(action)}`)
     if (!args.objective) throw new Error('assign requires objective')
-    const current = ctx.goals.get(agent)
+    const current = goals.get(agent)
     if (current && current.phase !== 'complete')
       throw new Error(`teammate ${args.target} already has an active goal (${current.phase}); complete or clear it first`)
     return {
       ok: true,
       target: row.name,
-      goal: ctx.goals.create(agent, {
+      goal: goals.create(agent, {
         objective: args.objective,
         ...(args.maxGoalRounds ? { maxGoalRounds: args.maxGoalRounds } : {}),
       }),
@@ -458,6 +459,9 @@ const taskTools = (store) => {
               throw new Error('failed requires note: which condition changes next time')
             if (args.status === 'blocked' && !args.blockedReason)
               throw new Error('blocked requires blockedReason: whom or what it waits for')
+            // 防回避（任务 t-mxao5zwo-en）：记阻塞前先给已试路径或 ≥2 条命令+退出码证据。
+            if (args.status === 'blocked' && blockedEvidenceMissing(task, args))
+              throw new Error(BLOCKED_EVIDENCE_REASON)
             if (args.status === 'done') {
               const results = await runAcceptance(task)
               task.verification = { at: Date.now(), results }
@@ -579,7 +583,9 @@ const publicTools = (config, store, storePath) => {
     try {
       await fs.stat(path)
       return true
-    } catch {
+    } catch (error) {
+      // 「不存在」是正常探测结果；其它 stat 失败记 errors 后按不存在处理。
+      if (error?.code !== 'ENOENT') recordError('session-log', path, error?.message ?? error)
       return false
     }
   }
@@ -668,27 +674,52 @@ const publicTools = (config, store, storePath) => {
 }
 
 export function apply(ctx, config) {
+  // 能力快照：先探测事件/服务/版本并落 <DSH_HOME>/blacksailflow/capability.json，
+  // 后续 section 注册与降级都往同一个 errors 数组追加。
+  const capability = probeCapabilities(ctx)
+  console.log(`[blacksailflow] dsh ${capability.dsh.version} (source: ${capability.dsh.source})`)
+  const required = new Set(inject)
+  capability.inject = {
+    required: [...required],
+    missing: [...required].filter((service) => !capability.services[service]?.exists),
+  }
+  for (const service of capability.inject.missing) {
+    console.error(
+      `[blacksailflow] required service missing: ${service}; host keeps this plugin PENDING and never calls apply (inject = ${inject.join(', ')})`,
+    )
+  }
+  writeCapabilitySnapshot(capability)
+
   installSystemSections(ctx)
+  const tools = getService(ctx, 'tools')
+  const registerTool = (tool) => {
+    if (!tools?.register) return
+    ctx.effect(() => tools.register(tool))
+  }
   const storePath = config?.storePath ?? BOARD_PATH
   const store = createStore(storePath)
   if (config?.goals?.enabled !== false) {
-    ctx.effect(() => ctx.tools.register(goalTool(ctx)))
+    registerTool(goalTool(ctx))
   }
   if (config?.dispatchGoal?.enabled !== false) {
-    ctx.effect(() => ctx.tools.register(goalDispatchTool(ctx)))
+    registerTool(goalDispatchTool(ctx))
   }
   if (config?.tasks?.enabled !== false) {
     for (const tool of taskTools(store)) {
-      ctx.effect(() => ctx.tools.register(tool))
+      registerTool(tool)
     }
   }
   if (config?.publicInfo?.enabled) {
     for (const tool of publicTools(config, store, storePath)) {
-      ctx.effect(() => ctx.tools.register(tool))
+      registerTool(tool)
     }
   }
   if (config?.roles?.enabled !== false) {
     installRoleHooks(ctx, config?.roles ?? {})
+  }
+  // 角色探针：agent/created 时写一条 JSONL，用于复核 classify（LA-021 已去掉伪用户消息注入）。
+  if (config?.roleProbe?.enabled !== false) {
+    installRoleProbe(ctx)
   }
   if (config?.foldTitles?.enabled !== false) {
     installFoldTitles(ctx, config?.foldTitles ?? {})
@@ -696,5 +727,44 @@ export function apply(ctx, config) {
   if (config?.goalRearm?.enabled !== false) {
     installGoalRearm(ctx, config?.goalRearm ?? {})
   }
+  // 实测探针：旁听每次 system-prompt/assemble，只 append 不修改（任务 t-mxbmajz0-rr）。
+  if (config?.promptProbe?.enabled !== false) {
+    installPromptProbe(ctx, config?.promptProbe ?? {})
+  }
   installHookForms(ctx)
+  // 最终快照：包含 section 注册计数与各降级路径记下的 errors。
+  writeCapabilitySnapshot(capability)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 防回避：status=blocked 必须先给 ≥1 条已试路径 + ≥1 条命令+退出码证据（任务 t-mxao5zwo-en / LA-007）。
+// 新代码固定追加在文件尾：上面的行号被 docs/design/hooks/HOOKS.md 以 file:line 引用。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 四条可试路径：与 hooks/resident-rules.md、roles.mjs 的回避提醒同一口径。 */
+const EVADE_PATHS = ['本地源码补丁', '插件绕行', '协议兼容', '替代实现']
+
+/** 正确格式写进报错，model 按它补，不用猜。 */
+const BLOCKED_EVIDENCE_REASON =
+  '阻塞必须附已试路径：本地源码补丁 / 插件绕行 / 协议兼容 / 替代实现。blockedReason 需含「已试」段落并至少写一条路径，且附 ≥1 条带 command+exitCode 的 evidence。'
+
+/** blockedReason 是否写了「已试」段落且至少提到一条路径。 */
+function triedPathsEnough(text) {
+  const value = String(text ?? '')
+  return value.includes('已试') && EVADE_PATHS.some((name) => value.includes(name))
+}
+
+/** 本任务已有 evidence + 本次传入里带 command 与 exitCode 的条数（一次只传一条，靠已有条目凑合计）。 */
+function countedEvidence(task, args) {
+  const existing = Array.isArray(task?.evidence) ? task.evidence : []
+  const rows = [...existing, ...(args?.evidence ? [args.evidence] : [])]
+  return rows.filter(
+    (entry) =>
+      typeof entry?.command === 'string' && entry.command.trim() !== '' && Number.isInteger(entry?.exitCode),
+  ).length
+}
+
+/** 只在 status=blocked 时调用：已试路径与证据两者缺一才返回 true。 */
+function blockedEvidenceMissing(task, args) {
+  return !triedPathsEnough(args?.blockedReason) || countedEvidence(task, args) < 1
 }

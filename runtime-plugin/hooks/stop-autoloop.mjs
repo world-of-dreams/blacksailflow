@@ -7,10 +7,12 @@
  *     Stop 事件挂在 agent/turn-stopping；decision=deny 时用 agent.steer() 强制继续。
  *   - 输出协议 @deepseek-ai/dsh-hook-protocol lib/index.js L232-250：
  *     顶层 {"decision":"block","reason":"..."} 合并为 deny。
- *   - Stop payload 只有 session_id（同文件 L357-362 base()、L393-398 stopPayload()），没有 agent 身份字段。
+ *   - Stop payload 只有 session_id / cwd 等基础字段（同文件 L357-362 base()、L393-398 stopPayload()），没有 agent 身份字段。
  *   - 行为规格：hooks/11-三档工作方式与自主循环规格.md §二。
  *
  * 行为：
+ *   0. 先判项目根：只有 blacksailflow 项目才继续；其它项目立即放行，不读任务表（LA-015）。
+ *      命中条件见 isBlacksailflowProject；项目根按 findProjectRoot 的 `.git` 上溯规则取。
  *   1. 只判本会话自己名下的 running 任务（owner 判定见下）；别人的、非 running 的不判。
  *   2. 对这些任务逐条执行 acceptance[i].verify.command（cwd=verify.cwd）：
  *      全部 exit 0 = 达标 → 放行；任一非 0/超时/缺 verify/超预算 = 未达标 → decision:block，
@@ -33,7 +35,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 
 import { BOARD_PATH, HOOK_STATE_DIR, SESSIONS_ROOT as SESSIONS_ROOT_PATH } from '../paths.mjs';
@@ -48,6 +50,34 @@ const MAX_ENTRIES = 200;
 const MAX_TASKS = 2;
 const CMD_TIMEOUT_MS = 4000;
 const TOTAL_BUDGET_MS = 9000;
+
+/** DSH 项目根：从 cwd 向上找最近的 `.git`，找不到就用 cwd 自身。
+ *  与 dsh-skill-filesystem 的 findProjectRoot（lib/index.js:810）同规则。
+ */
+function findProjectRoot(cwd) {
+  const start = resolvePath(cwd);
+  let current = start;
+  while (true) {
+    if (existsSync(join(current, '.git'))) return current;
+    const parent = dirname(current);
+    if (parent === current) return start;
+    current = parent;
+  }
+}
+
+/** 项目根是否 blacksailflow 项目（LA-015）：命中才继续，不命中立即静默放行。
+ *  命中条件（任一）：
+ *    1. 项目根路径含 `blacksailflow` 段（项目根就在 bsf 仓库/子目录里）；
+ *    2. 项目根含 blacksailflow 的任务表 manifest（`blacksailflow/manifest.json`）；
+ *    3. 项目根含 `.dsh/blacksailflow` 项目标记。
+ */
+function isBlacksailflowProject(projectRoot) {
+  const segments = projectRoot.toLowerCase().split(/[\\/]+/);
+  if (segments.includes('blacksailflow')) return true;
+  if (existsSync(join(projectRoot, 'blacksailflow', 'manifest.json'))) return true;
+  if (existsSync(join(projectRoot, '.dsh', 'blacksailflow'))) return true;
+  return false;
+}
 
 function readStdin(maxWaitMs = 2000) {
   return new Promise((resolve) => {
@@ -290,6 +320,14 @@ try {
 }
 
 const sessionId = typeof payload.session_id === 'string' ? payload.session_id : '';
+const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : process.cwd();
+
+// 项目根不是 blacksailflow：立即放行，不读任务表；与 bsf 无关的会话不再付任务表读开销（LA-015）。
+if (!isBlacksailflowProject(findProjectRoot(cwd))) {
+  process.stdout.write('{}\n');
+  process.exit(0);
+}
+
 const board = readJson(MANIFEST);
 const allRunning = Array.isArray(board?.tasks)
   ? board.tasks.filter((task) => task && task.status === 'running')

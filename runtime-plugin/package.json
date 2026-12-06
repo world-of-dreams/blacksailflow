@@ -17,11 +17,15 @@
     "fold-titles.mjs",
     "goal-rearm.mjs",
     "paths.mjs",
+    "dsh-adapter.mjs",
     "cordis.patch.yml",
     "hooks/*.mjs",
     "locale/*.json",
     "icon.svg"
   ],
+  "peerDependencies": {
+    "dsh": ">=0.2 <0.3"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
